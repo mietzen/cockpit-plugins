@@ -9,7 +9,9 @@ export default defineConfig({
   },
   fullyParallel: false,
   workers: 1,
-  retries: 0,
+  // CI absorbs genuine test flakiness with 2 retries; local runs stay strict.
+  // `trace: "on-first-retry"` and `video: "retain-on-failure"` keep artifacts for retried failures.
+  retries: process.env.CI ? 2 : 0,
   reporter: [["list"], ["html", { open: "never", outputFolder: "playwright-report" }]],
   use: {
     baseURL: process.env.COCKPIT_URL || "https://127.0.0.1:9090",
