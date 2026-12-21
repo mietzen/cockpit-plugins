@@ -193,8 +193,53 @@ jobs:
 
       - name: Install Playwright & Browsers
         run: |
+          # The runner shell is already `bash -eo pipefail`.
           npm ci
-          npx playwright install chromium --with-deps
+
+          # Split the install so apt-mirror flakiness cannot sink the browser download:
+          #   1. `install chromium`      -> Playwright CDN only; populates ~/.cache/ms-playwright,
+          #                                 which keeps the actions/cache@v6 step above effective.
+          #   2. `install-deps chromium` -> apt-get against the Ubuntu mirror; retried below.
+          # `--with-deps` ran both as a single shot, so one apt `Ign:`/`Get:` failure became a
+          # hard job failure: "Installation process exited with code: 100" (run 46663607311).
+          npx playwright install chromium
+
+          # Let apt itself retry each failed fetch 3x (the `apt-get -o Acquire::Retries=3`
+          # equivalent, written as an apt.conf.d drop-in because `install-deps` spawns apt-get
+          # without a way to forward CLI options). Best effort: if the drop-in cannot be
+          # written, the bounded loop below still absorbs the flake.
+          printf 'Acquire::Retries "3";\n' \
+            | sudo tee /etc/apt/apt.conf.d/99-playwright-install-deps-retries >/dev/null || true
+
+          # Bounded retry: 3 attempts with linear backoff. An outage that survives all three
+          # attempts still fails the step (no continue-on-error), so a genuinely broken
+          # dependency set or an offline mirror can never be masked.
+          attempts=3
+          rc=0
+          for attempt in $(seq 1 "${attempts}"); do
+            echo "::group::playwright install-deps chromium (attempt ${attempt}/${attempts})"
+            rc=0
+            npx playwright install-deps chromium || rc=$?
+            echo "::endgroup::"
+
+            if [ "${rc}" -eq 0 ]; then
+              echo "Playwright system dependencies installed on attempt ${attempt}/${attempts}."
+              exit 0
+            fi
+
+            if [ "${attempt}" -eq "${attempts}" ]; then
+              echo "::error::'playwright install-deps chromium' failed ${attempts} times in a row (last exit ${rc}). Apt mirror still unreachable after retries with Acquire::Retries=3."
+              exit "${rc}"
+            fi
+
+            backoff=$(( attempt * 15 ))
+            echo "::warning::apt mirror flake on attempt ${attempt}/${attempts} (exit ${rc}); retrying with apt-get -o Acquire::Retries=3 in ${backoff}s."
+            sleep "${backoff}"
+          done
+
+          # Only reachable if `attempts` is ever set below 1; keep the step hard-failing.
+          echo "::error::No install attempts were made; Playwright dependencies are missing."
+          exit 1
 
       - name: Run E2E Playwright Suite for ${{ matrix.plugin }}
         run: |
@@ -217,7 +262,10 @@ jobs:
           retention-days: 7
 
       - name: Upload E2E Test Failure Artifacts
-        if: failure()
+        # always(): with retries in CI a test can fail on attempt 1 and pass on attempt 2,
+        # which leaves the leg green - failure() would then skip the flaky attempt's artifacts.
+        # An empty test-results/ is a harmless no-op for upload-artifact.
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: playwright-failure-${{ matrix.plugin }}
