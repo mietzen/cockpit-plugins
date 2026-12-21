@@ -5,18 +5,68 @@ on:
     - cron: "0 0 * * 1" # Weekly every Monday
   workflow_dispatch:
 
+# The default GITHUB_TOKEN only reads here (upstream release lookup). Every write
+# (branch push + pull request) goes through the GitHub App token minted below, so
+# least privilege is enough.
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 jobs:
   check-upstream:
     name: Check Latest coder/code-server Release
     runs-on: ubuntu-latest
     steps:
+      # GITHUB_TOKEN is NOT sufficient for this job: a pull request opened with it
+      # gets its pull_request workflow runs parked in the "action_required" state
+      # (a maintainer has to click "Approve and run"), and the default token cannot
+      # trigger downstream workflows at all. An App token behaves like a real user.
+      - name: Mint GitHub App Token
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Verify GitHub App Credentials
+        if: always()
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          APP_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -uo pipefail
+          missing=""
+          if [ -z "${APP_ID:-}" ]; then missing="${missing} APP_ID"; fi
+          if [ -z "${APP_PRIVATE_KEY:-}" ]; then missing="${missing} APP_PRIVATE_KEY"; fi
+          if [ -z "${APP_TOKEN:-}" ]; then missing="${missing} app-token-output"; fi
+          if [ -n "${missing}" ]; then
+            echo "::error title=GitHub App credentials missing::Cannot open the sync PR unattended; missing:${missing}"
+            cat <<'EOF'
+          Cannot open the upstream sync PR without a GitHub App token.
+
+          Why GITHUB_TOKEN is not enough: pull requests opened with the default token
+          have their pull_request workflows held in "action_required" until a
+          maintainer approves them, and GITHUB_TOKEN cannot trigger downstream
+          workflows at all.
+
+          One-time fix (repo admin):
+            1. Use the org GitHub App installed on this repository with permissions
+               Contents: Read and write, Pull requests: Read and write, Metadata: Read.
+            2. Settings -> Secrets and variables -> Actions -> New repository secret
+                 APP_ID          = the App ID shown on the App settings page
+                 APP_PRIVATE_KEY = the complete contents of the App private key (.pem)
+            3. Re-run this workflow.
+          EOF
+            exit 1
+          fi
+          echo "==> GitHub App token available"
+
       - name: Checkout Repository
         uses: actions/checkout@v7
+        with:
+          token: ${{ steps.token.outputs.token }}
+          # Keep the token in .git/config so the `git push` below authenticates.
+          persist-credentials: true
 
       - name: Fetch Latest Upstream Version
         id: upstream
@@ -25,39 +75,160 @@ jobs:
         run: |
           LATEST_TAG=$(gh api repos/coder/code-server/releases/latest --jq .tag_name | sed -E 's/^v//')
           CURRENT_VERSION=$(jq -r '.packages[] | select(.name=="code-server") | .version' plugins/code-server/upstream.json)
-          echo "latest_version=$LATEST_TAG" >> $GITHUB_OUTPUT
-          echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
+          echo "latest_version=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          echo "current_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
           echo "==> Latest upstream release: $LATEST_TAG (Current: $CURRENT_VERSION)"
           if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "$CURRENT_VERSION" ]; then
-            echo "has_update=true" >> $GITHUB_OUTPUT
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
           else
-            echo "has_update=false" >> $GITHUB_OUTPUT
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
           fi
+
+      # Housekeeping: a long-failing run used to force-push a fresh branch per
+      # version and never open a PR, so 9 stale chore/update-* branches piled up.
+      # Once a newer release supersedes an older open sync branch, delete the older
+      # one. The namespace check below is the hard boundary: only branches matching
+      # chore/update-code-server-v<digits-and-dots> can ever be deleted, never main.
+      - name: Prune Superseded Update Branches
+        if: steps.upstream.outputs.has_update == 'true'
+        # Housekeeping must never block the sync: a failed prune must not skip the
+        # version bump + PR step below.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.token.outputs.token }}
+          NEW_VERSION: ${{ steps.upstream.outputs.latest_version }}
+        run: |
+          set -euo pipefail
+
+          OWNER_REPO="${GITHUB_REPOSITORY:?}"
+          BRANCH_PREFIX="chore/update-code-server-v"
+          MAX_PRUNE=50
+
+          # version_lt A B: true when A is strictly older than B. Compares dotted
+          # numeric components, missing components count as 0 (4.139 < 4.139.1).
+          version_lt() {
+            local i max x y
+            local -a av bv
+            IFS=. read -r -a av <<< "${1#v}"
+            IFS=. read -r -a bv <<< "${2#v}"
+            max=${#av[@]}
+            if [ "${#bv[@]}" -gt "$max" ]; then max=${#bv[@]}; fi
+            for ((i = 0; i < max; i++)); do
+              x="${av[i]:-0}"
+              y="${bv[i]:-0}"
+              x="${x//[!0-9]/}"
+              y="${y//[!0-9]/}"
+              x=$((10#${x:-0}))
+              y=$((10#${y:-0}))
+              if [ "$x" -lt "$y" ]; then return 0; fi
+              if [ "$x" -gt "$y" ]; then return 1; fi
+            done
+            return 1
+          }
+
+          refs=$(gh api --paginate "repos/${OWNER_REPO}/git/matching-refs/heads/${BRANCH_PREFIX}" \
+                   --jq '.[].ref' 2>/dev/null || true)
+
+          pruned=0
+          failed=0
+          while IFS= read -r ref; do
+            if [ -z "$ref" ]; then continue; fi
+            branch="${ref#refs/heads/}"
+
+            # Hard boundary: only our own namespace, nothing else.
+            case "$branch" in
+              "$BRANCH_PREFIX"*) ;;
+              *) continue ;;
+            esac
+
+            version="${branch#"$BRANCH_PREFIX"}"
+            # Only plain dotted versions; skip anything odd instead of guessing.
+            case "$version" in
+              ''|*[!0-9.]*) continue ;;
+            esac
+
+            # Never touch the branch this run is about to (re)use.
+            if [ "$version" = "$NEW_VERSION" ]; then continue; fi
+            if ! version_lt "$version" "$NEW_VERSION"; then continue; fi
+
+            if [ "$pruned" -ge "$MAX_PRUNE" ]; then
+              echo "==> Prune limit (${MAX_PRUNE}) reached, leaving the rest for the next run"
+              break
+            fi
+
+            echo "==> Pruning superseded branch ${branch} (v${version} < v${NEW_VERSION})"
+            # A single failed DELETE (e.g. 404 from an overlapping run) must not
+            # abort the prune: warn, keep going, and let the sync proceed.
+            if gh api -X DELETE "repos/${OWNER_REPO}/git/refs/heads/${branch}" >/dev/null; then
+              pruned=$((pruned + 1))
+            else
+              echo "::warning title=Branch prune failed::Could not delete ${branch}; continuing with the remaining branches"
+              failed=$((failed + 1))
+            fi
+          done <<< "$refs"
+
+          echo "==> Pruned ${pruned} superseded branch(es), ${failed} deletion failure(s)"
 
       - name: Update Upstream Version and Open PR
         if: steps.upstream.outputs.has_update == 'true'
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ steps.token.outputs.token }}
           LATEST_VERSION: ${{ steps.upstream.outputs.latest_version }}
           CURRENT_VERSION: ${{ steps.upstream.outputs.current_version }}
         run: |
+          set -euo pipefail
           echo "==> Updating code-server from $CURRENT_VERSION to $LATEST_VERSION..."
           BRANCH_NAME="chore/update-code-server-v${LATEST_VERSION}"
-          git checkout -b "$BRANCH_NAME"
+
+          # Idempotent re-runs: reuse the branch if a previous run already pushed it
+          # (checkout -B from origin/<branch> keeps the PR a single-commit diff).
+          if git ls-remote --exit-code --heads origin "$BRANCH_NAME" >/dev/null 2>&1; then
+            echo "==> Remote branch ${BRANCH_NAME} exists, reusing it"
+            git fetch --no-tags origin "+refs/heads/${BRANCH_NAME}:refs/remotes/origin/${BRANCH_NAME}"
+            git checkout -B "$BRANCH_NAME" "origin/${BRANCH_NAME}"
+          else
+            git checkout -b "$BRANCH_NAME"
+          fi
 
           jq --arg v "$LATEST_VERSION" '(.packages[] | select(.name=="code-server")).version = $v' plugins/code-server/upstream.json > tmp.json && mv tmp.json plugins/code-server/upstream.json
 
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add plugins/code-server/upstream.json
-          git commit -m "Update code-server upstream to v${LATEST_VERSION}
+          if git diff --cached --quiet; then
+            echo "==> Nothing to commit, ${BRANCH_NAME} already pins v${LATEST_VERSION}"
+          else
+            git commit -m "Update code-server upstream to v${LATEST_VERSION}
 
             Automated upstream sync updating pinned code-server package to
             v${LATEST_VERSION}."
+          fi
 
-          git push -u origin "$BRANCH_NAME" --force
-          gh pr create \
-            --title "Update code-server upstream to v${LATEST_VERSION}" \
-            --body "Automated update for coder/code-server upstream release v${LATEST_VERSION}." \
-            --head "$BRANCH_NAME" \
-            --base main
+          # Only this one branch can ever be pushed; main is never a push target.
+          case "$BRANCH_NAME" in
+            chore/update-code-server-v*) ;;
+            *)
+              echo "::error::Refusing to push unexpected branch ${BRANCH_NAME}"
+              exit 1
+              ;;
+          esac
+          git push --force-with-lease -u origin "$BRANCH_NAME"
+
+          PR_TITLE="Update code-server upstream to v${LATEST_VERSION}"
+          PR_BODY="Automated update for coder/code-server upstream release v${LATEST_VERSION}."
+
+          # Idempotent PR handling: a second run for the same version must update
+          # the existing PR, not fail with "a pull request for branch already exists".
+          PR_INFO=$(gh pr view "$BRANCH_NAME" --json number,state --jq '"\(.number) \(.state)"' 2>/dev/null || true)
+          PR_NUMBER="${PR_INFO%% *}"
+          PR_STATE="${PR_INFO##* }"
+          if [ -n "${PR_NUMBER}" ] && [ "${PR_STATE}" = "OPEN" ]; then
+            echo "==> PR #${PR_NUMBER} already open for ${BRANCH_NAME}, updating it"
+            gh pr edit "$PR_NUMBER" --title "$PR_TITLE" --body "$PR_BODY"
+          else
+            gh pr create \
+              --title "$PR_TITLE" \
+              --body "$PR_BODY" \
+              --head "$BRANCH_NAME" \
+              --base main
+          fi
