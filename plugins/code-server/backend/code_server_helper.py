@@ -17,6 +17,7 @@ try:
         write_code_server_config,
         resolve_username,
         get_user_uid,
+        UserResolutionError,
         AUTH_PASSWORD,
     )
     from .service_manager import (
@@ -36,6 +37,7 @@ except ImportError:
         write_code_server_config,
         resolve_username,
         get_user_uid,
+        UserResolutionError,
         AUTH_PASSWORD,
     )
     from service_manager import (
@@ -168,7 +170,17 @@ def main():
         print(json.dumps({"status": "error", "error": "No command specified"}))
         sys.exit(1)
 
-    result = handle_command(sys.argv[1:])
+    try:
+        result = handle_command(sys.argv[1:])
+    except UserResolutionError as e:
+        # Fail closed: never act on a guessed account. Resolution happens before
+        # any chown/systemctl side effect, so the error path touches no account.
+        result = {
+            "status": "error",
+            "error": str(e),
+            "code": "user-unresolved",
+        }
+
     print(json.dumps(result))
     if result.get("status") == "error":
         sys.exit(1)

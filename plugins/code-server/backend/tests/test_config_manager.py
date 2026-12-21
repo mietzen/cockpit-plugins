@@ -1,7 +1,7 @@
 import os
 import pwd
 import tempfile
-from unittest.mock import patch
+from unittest.mock import patch, mock_open
 import pytest
 from backend.config_manager import (
     parse_code_server_config,
@@ -9,12 +9,25 @@ from backend.config_manager import (
     ensure_user_ownership,
     get_user_config_path,
     resolve_username,
+    get_user_uid,
+    UserResolutionError,
     CodeServerConfig,
     DEFAULT_AUTH,
     get_default_port_for_user,
     get_default_bind_addr_for_user,
     get_default_socket_path_for_user,
 )
+
+# Production NAS accounts: nils (1000), larissa (1001), test (1123).
+FAKE_PASSWD = (
+    "root:x:0:0:root:/root:/bin/bash\n"
+    "nils:x:1000:1000::/home/nils:/bin/bash\n"
+    "larissa:x:1001:1001::/home/larissa:/bin/bash\n"
+)
+
+
+def fake_pw(name="larissa", uid=1001, gid=1001):
+    return pwd.struct_passwd((name, "x", uid, gid, name, f"/home/{name}", "/bin/bash"))
 
 
 def test_parse_default_config_when_file_not_found():
@@ -63,12 +76,98 @@ def test_parse_valid_yaml_config():
         os.remove(tmp_path)
 
 
-def test_resolve_username_from_passwd():
-    fake_passwd = "root:x:0:0:root:/root:/bin/bash\nregularuser:x:1005:1005::/home/regularuser:/bin/bash\n"
-    with patch.dict(os.environ, {}, clear=True), \
-         patch("builtins.open", patch("builtins.open", unittest_mock_open=True, side_effect=lambda f, *args, **kwargs: [l + "\n" for l in fake_passwd.splitlines()] if f == "/etc/passwd" else open(f, *args, **kwargs))):
-        u = resolve_username(None)
-        assert u in ("regularuser", "nils", "root")
+def test_explicit_username_wins_over_environment():
+    env = {
+        "PAM_USER": "larissa",
+        "SUDO_USER": "test",
+        "COCKPIT_USER": "test",
+        "LOGNAME": "nils",
+        "USER": "nils",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        assert resolve_username("test-user") == "test-user"
+        assert resolve_username("  test-user  ") == "test-user"
+
+
+def test_pam_user_beats_sudo_user():
+    env = {
+        "PAM_USER": "larissa",
+        "SUDO_USER": "nils",
+        "COCKPIT_USER": "nils",
+        "LOGNAME": "nils",
+        "USER": "nils",
+    }
+    with patch.dict(os.environ, env, clear=True):
+        assert resolve_username(None) == "larissa"
+
+
+def test_sudo_user_beats_user_and_logname():
+    with patch.dict(os.environ, {"SUDO_USER": "larissa", "LOGNAME": "root", "USER": "root"}, clear=True):
+        assert resolve_username(None) == "larissa"
+
+    with patch.dict(os.environ, {"SUDO_USER": "larissa", "USER": "nils", "LOGNAME": "nils"}, clear=True):
+        assert resolve_username(None) == "larissa"
+
+
+def test_cockpit_user_beats_logname():
+    with patch.dict(os.environ, {"COCKPIT_USER": "larissa", "LOGNAME": "nils", "USER": "nils"}, clear=True):
+        assert resolve_username(None) == "larissa"
+
+
+def test_explicit_root_argument_resolves_to_root():
+    with patch.dict(os.environ, {}, clear=True):
+        assert resolve_username("root") == "root"
+        assert get_user_uid("root") == 0
+        assert get_default_socket_path_for_user("root") == "/run/code-server/0/code-server.sock"
+
+
+def test_root_valued_environment_vars_are_not_trusted():
+    env = {"PAM_USER": "root", "SUDO_USER": "root", "COCKPIT_USER": "root", "LOGNAME": "root", "USER": "root"}
+    with patch.dict(os.environ, env, clear=True):
+        with pytest.raises(UserResolutionError):
+            resolve_username(None)
+
+
+def test_unresolvable_environment_raises_instead_of_first_uid_over_1000():
+    """Regression test: this used to return the first uid >= 1000 ('nils')."""
+    with patch.dict(os.environ, {"LOGNAME": "root", "USER": "root"}, clear=True), \
+         patch("builtins.open", mock_open(read_data=FAKE_PASSWD)) as mocked_open:
+        with pytest.raises(UserResolutionError) as excinfo:
+            resolve_username(None)
+
+        # Never answer with a guessed account, in particular not the first human uid.
+        assert "nils" not in str(excinfo.value)
+        # The /etc/passwd scan must be gone entirely.
+        mocked_open.assert_not_called()
+
+        with pytest.raises(UserResolutionError):
+            get_default_socket_path_for_user(None)
+
+
+def test_get_user_uid_raises_instead_of_returning_1000():
+    with patch.dict(os.environ, {}, clear=True):
+        with pytest.raises(UserResolutionError):
+            get_user_uid(None)
+
+    # An explicit but unknown account must not silently target uid 1000 either.
+    with patch.dict(os.environ, {}, clear=True), patch("pwd.getpwnam", side_effect=KeyError("larissa")):
+        with pytest.raises(UserResolutionError) as excinfo:
+            get_user_uid("larissa")
+        assert "--user" in str(excinfo.value)
+
+
+def test_normal_non_root_user_still_resolves():
+    with patch.dict(os.environ, {"LOGNAME": "larissa", "USER": "larissa"}, clear=True), \
+         patch("pwd.getpwnam", return_value=fake_pw("larissa", 1001)):
+        assert resolve_username(None) == "larissa"
+        assert get_user_uid(None) == 1001
+        assert get_user_uid("larissa") == 1001
+        assert get_default_socket_path_for_user(None) == "/run/code-server/1001/code-server.sock"
+
+    # LOGNAME unset/root falls back to a non-root USER.
+    with patch.dict(os.environ, {"LOGNAME": "root", "USER": "larissa"}, clear=True), \
+         patch("pwd.getpwnam", return_value=fake_pw("larissa", 1001)):
+        assert resolve_username(None) == "larissa"
 
 
 
@@ -291,5 +390,3 @@ def test_sock_path_isolated():
         assert get_default_socket_path_for_user("alice") == "/run/code-server/1002/code-server.sock"
     with patch.dict(os.environ, {"USER": "root", "LOGNAME": "root"}, clear=True):
         assert get_default_socket_path_for_user("root") == "/run/code-server/0/code-server.sock"
-
-

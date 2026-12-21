@@ -1,4 +1,5 @@
 import json
+import os
 import pytest
 from unittest.mock import patch, MagicMock
 from backend.code_server_helper import handle_command, main
@@ -163,3 +164,28 @@ def test_main_cli_execution():
         with pytest.raises(SystemExit) as exc:
             main()
         assert exc.value.code == 1
+
+
+def test_main_reports_unresolvable_user_as_json_without_acting(capsys):
+    """Security regression: fail closed instead of acting on a guessed account."""
+    with patch.dict(os.environ, {"LOGNAME": "root", "USER": "root"}, clear=True), \
+         patch("sys.argv", ["code_server_helper.py", "status"]), \
+         patch("backend.code_server_helper.manage_service") as mock_manage, \
+         patch("backend.service_manager.subprocess.run") as mock_run, \
+         patch("os.chown") as mock_chown, \
+         patch("os.chmod") as mock_chmod:
+        with pytest.raises(SystemExit) as exit_info:
+            main()
+
+    assert exit_info.value.code == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "error"
+    assert payload["code"] == "user-unresolved"
+    assert "--user" in payload["error"]
+    # No account may be touched on the error path.
+    assert "user" not in payload
+    assert "uid" not in payload
+    mock_manage.assert_not_called()
+    mock_run.assert_not_called()
+    mock_chown.assert_not_called()
+    mock_chmod.assert_not_called()
