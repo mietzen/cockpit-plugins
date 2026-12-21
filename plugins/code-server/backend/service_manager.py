@@ -26,16 +26,23 @@ REASON_CLEANUP_ERROR = "cleanup_error"
 # /proc/net/unix layout, whitespace separated:
 #   Num: RefCount Protocol Flags Type St Inode Path
 # Field 6 (index 5) is the socket state, field 8 (index 7) the bound/peer path.
-# 01 = listening, 02 = connected, 03 = disconnecting.
+# St values (Linux v6.12): 01 = SS_UNCONNECTED (listener or bound/idle socket),
+# 02 = SS_CONNECTING, 03 = SS_CONNECTED, 04 = SS_DISCONNECTING. A connected pair
+# shows RefCount 3 on both endpoints; the accepted server-side socket keeps the
+# bound path while the client endpoint is pathless.
 PROC_NET_UNIX_PATH = "/proc/net/unix"
 PROC_NET_UNIX_MAX_BYTES = 2 * 1024 * 1024
 UNIX_SOCK_STATE_FIELD = 5
 UNIX_SOCK_PATH_FIELD = 7
 UNIX_SOCK_MIN_FIELDS = 8
-UNIX_SOCK_STATE_LISTENING = "01"
+UNIX_SOCK_STATE_UNCONNECTED = "01"
 CODE_SERVER_SOCKET_NAME = "code-server.sock"
-# Only these unit states prove that no client can be attached any more.
-UNIT_INACTIVE_STATES = ("inactive", "failed", "unknown")
+# $XDG_RUNTIME_DIR-relative flat socket kept for pre-#90 deployments, see the Caddyfile
+CODE_SERVER_FLAT_SOCKET_NAME = "{uid}.sock"
+# Only these `systemctl is-active` states prove no client can be attached any more.
+# systemd 257 prints active/reloading/inactive/failed/activating/deactivating/
+# maintenance/refreshing; anything else (or unreadable output) counts as active.
+UNIT_INACTIVE_STATES = ("inactive", "failed")
 
 
 def get_binary_info() -> Dict[str, Any]:
@@ -76,13 +83,17 @@ try:
     from .config_manager import (
         resolve_username,
         get_default_socket_path_for_user,
+        get_user_config_path,
         get_user_uid,
+        parse_code_server_config,
     )
 except ImportError:
     from config_manager import (
         resolve_username,
         get_default_socket_path_for_user,
+        get_user_config_path,
         get_user_uid,
+        parse_code_server_config,
     )
 
 
@@ -259,35 +270,60 @@ def get_code_server_socket_paths(username: Optional[str] = None) -> List[str]:
     except Exception:
         user = None
 
-    if user == "root":
-        _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, "0", CODE_SERVER_SOCKET_NAME))
-        return paths
+    uid: Optional[int] = None
+    if user != "root":
+        try:
+            uid = get_user_uid(username)
+        except Exception:
+            uid = None
 
-    try:
-        _add(get_default_socket_path_for_user(username))
-    except Exception:
-        pass
-    try:
-        _add(
-            os.path.join(
-                RUN_CODE_SERVER_BASE_DIR,
-                str(get_user_uid(username)),
-                CODE_SERVER_SOCKET_NAME,
+        try:
+            _add(get_default_socket_path_for_user(username))
+        except Exception:
+            pass
+        if uid is not None:
+            _add(
+                os.path.join(
+                    RUN_CODE_SERVER_BASE_DIR,
+                    str(uid),
+                    CODE_SERVER_SOCKET_NAME,
+                )
             )
-        )
+        if user:
+            # Per-username socket variant written by code-server@.service drop-ins
+            _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, user, CODE_SERVER_SOCKET_NAME))
+    else:
+        uid = 0
+        _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, "0", CODE_SERVER_SOCKET_NAME))
+
+    if uid is not None:
+        # Flat legacy path still proxied by packaging/caddy/Caddyfile (pre-#90 default)
+        _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, CODE_SERVER_FLAT_SOCKET_NAME.format(uid=uid)))
+
+    # The socket path actually configured for this user (custom paths, #109 transitions)
+    try:
+        config_path = get_user_config_path(username)
+        _add(parse_code_server_config(config_path, username).socket)
     except Exception:
         pass
-    if user:
-        # Per-username socket variant written by code-server@.service drop-ins
-        _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, user, CODE_SERVER_SOCKET_NAME))
 
     return paths
 
 
-def _read_proc_net_unix(path: str = PROC_NET_UNIX_PATH) -> str:
-    # Bounded read: the kernel socket table is small, but never load it unbounded
-    with open(path, "r", encoding="utf-8", errors="replace") as handle:
-        return handle.read(PROC_NET_UNIX_MAX_BYTES)
+def _read_proc_net_unix(path: Optional[str] = None) -> str:
+    # Refuse to reason about a truncated kernel socket table: rows come in hash-bucket
+    # order, so a client row can land anywhere in the file. A capped read could hide it
+    # and make the caller believe nobody is connected (fail-open). Read one byte past
+    # the cap instead and raise, which the caller treats as "clients may be connected".
+    target = path or PROC_NET_UNIX_PATH
+    with open(target, "rb") as handle:
+        raw = handle.read(PROC_NET_UNIX_MAX_BYTES + 1)
+    if len(raw) > PROC_NET_UNIX_MAX_BYTES:
+        raise ValueError(
+            f"{target} exceeds {PROC_NET_UNIX_MAX_BYTES} bytes; refusing to trust a "
+            "truncated socket table"
+        )
+    return raw.decode("utf-8", errors="replace")
 
 
 def count_unix_socket_clients(proc_net_unix_text: str, socket_paths: Iterable[str]) -> int:
@@ -300,9 +336,10 @@ def count_unix_socket_clients(proc_net_unix_text: str, socket_paths: Iterable[st
     for line in proc_net_unix_text.splitlines():
         fields = line.split()
         if len(fields) < UNIX_SOCK_MIN_FIELDS:
-            # Header line or unnamed (pathless) socket
+            # Header line or unnamed (pathless) socket, e.g. the client endpoint
             continue
-        if fields[UNIX_SOCK_STATE_FIELD] == UNIX_SOCK_STATE_LISTENING:
+        if fields[UNIX_SOCK_STATE_FIELD] == UNIX_SOCK_STATE_UNCONNECTED:
+            # Listener or bound/idle socket: nobody is attached to it
             continue
         if fields[UNIX_SOCK_PATH_FIELD] in wanted:
             clients += 1
