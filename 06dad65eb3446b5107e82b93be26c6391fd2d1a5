@@ -1,0 +1,4 @@
+Topic: upstream-sync-workflows
+Decision: Mint a GitHub App token (actions/create-github-app-token@v3, client-id APP_ID + APP_PRIVATE_KEY) and use it as the checkout credential and as GH_TOKEN for gh; drop GITHUB_TOKEN write permissions to contents: read.
+Rationale: PRs opened with the default GITHUB_TOKEN have their pull_request runs held in action_required until a maintainer approves them and cannot trigger downstream workflows, so the sync PR could never get CI on its own. The App token behaves like a real user (pattern already used in mietzen's other repos).
+Context: issue #151, manual dispatch proof PRs #144/#145 landed action_required.
