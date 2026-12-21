@@ -48,7 +48,7 @@ export const App: React.FC = () => {
       }
       if (data.token) {
         const uid = data.uid ?? 1000;
-        document.cookie = `cs_token=${encodeURIComponent(data.token)}; path=/code-server/${uid}/; SameSite=Lax; Secure`;
+        document.cookie = `cs_token=${encodeURIComponent(data.token)}; path=/code-server/${uid}/; SameSite=Lax; Secure; Max-Age=604800`;
       }
       setStatus(data);
     } catch (err: any) {
