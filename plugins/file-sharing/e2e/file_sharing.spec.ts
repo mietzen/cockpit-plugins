@@ -473,16 +473,21 @@ test.describe.serial("Cockpit File Sharing Plugin Comprehensive E2E Suite", () =
     // The passdb entry is gone, so the table row must disappear as well.
     await expect(userRow).toHaveCount(0, { timeout: 10000 });
 
-    // Switch to User Access Matrix subtab and search
+    // --- User Access Matrix subtab and search ---------------------------------
     const matrixTab = frame.getByRole("tab", { name: /User Access Matrix/ }).first();
-    if (await matrixTab.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await matrixTab.click();
-      const searchInput = frame.locator("input[placeholder*='Search'], input[aria-label*='Search']").first();
-      if (await searchInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await searchInput.fill("test-user");
-        await page.waitForTimeout(300);
-      }
-    }
+    await expect(matrixTab).toBeVisible({ timeout: 5000 });
+    await matrixTab.click();
+    await expect(matrixTab).toHaveAttribute("aria-selected", "true", { timeout: 5000 });
+
+    const matrixTable = frame.locator("table[aria-label='User Access Matrix Table']").first();
+    await expect(matrixTable).toBeVisible({ timeout: 5000 });
+
+    const searchInput = frame.locator("input[placeholder*='Search'], input[aria-label*='Search']").first();
+    await expect(searchInput).toBeVisible({ timeout: 5000 });
+    await searchInput.fill("test-user");
+    await expect(searchInput).toHaveValue("test-user");
+    // A filtered matrix always renders a row: either the match or the "no data" placeholder.
+    await expect(matrixTable.locator("tbody tr").first()).toBeVisible({ timeout: 5000 });
   });
 
   test("12. Global Settings and Ansible Markers Modification", async () => {
