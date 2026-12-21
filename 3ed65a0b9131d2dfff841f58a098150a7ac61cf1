@@ -1,0 +1,4 @@
+Topic: ci-e2e-playwright-install
+Decision: Split 'Install Playwright & Browsers' into 'npx playwright install chromium' (CDN only, keeps ~/.cache/ms-playwright warm for actions/cache@v6) plus a bounded 3-attempt retry loop around 'npx playwright install-deps chromium', with an apt.conf.d drop-in setting Acquire::Retries=3 and linear backoff (15s, 30s).
+Rationale: The single-shot 'install chromium --with-deps' turned one transient Ubuntu mirror 'Ign:'/exit-100 into a hard job failure (run 46663607311, PR #141, code-server leg). Playwright spawns apt-get without a supported option-forwarding env var, so apt.conf.d is the only way to give apt itself retries. Looping outside keeps the browser download independent of the mirror and fails the step after the 3rd attempt, so no gate is weakened.
+Context: issue #146 / user instruction 2026-12-21
