@@ -29,6 +29,12 @@
 			header @valid_query_token Set-Cookie "cs_token={http.request.uri.query.token}; Path=/code-server/{re.cs.uid}/; SameSite=Lax; Secure; Max-Age=604800"
 			rewrite {re.cs.rest}
 			reverse_proxy unix//run/code-server/{re.cs.uid}/code-server.sock unix//run/code-server/{re.cs.uid}.sock {
+				# code-server refuses a WebSocket upgrade unless Origin matches Host, and a
+				# fronting proxy may rewrite Host before the request gets here. Dropping the
+				# browser's Origin on this last hop is safe: the request has already passed
+				# forward_auth (Cockpit session, SameSite=Strict) and the cs_token gate, so
+				# only an authenticated client can reach this socket.
+				header_up -Origin
 				lb_policy first
 				lb_try_duration 1s
 			}
