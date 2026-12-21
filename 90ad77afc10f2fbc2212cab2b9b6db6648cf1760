@@ -1,0 +1,4 @@
+Topic: code-server/session-cleanup
+Decision: Live-client probing fails CLOSED on every unverifiable input. A /proc/net/unix read longer than the cap raises instead of returning a prefix (the caller then reports "clients may be connected"); the socket candidate set covers the nested <uid>/code-server.sock, the flat legacy <uid>.sock proxied by the Caddyfile, the per-username variant and the socket actually configured in config.yaml.
+Rationale: Kernel socket rows are hash-bucket ordered, so a capped read can hide the client row and let cleanup stop a unit that is still serving a workbench (the #158 crash loop) - truncation must therefore be indistinguishable from "clients connected". The flat <uid>.sock was the pre-#90 plugin default and is still dual-proxied, so probing only the nested path fails open on existing deployments.
+Context: issue #158, PR #160 review (two blocking findings)
