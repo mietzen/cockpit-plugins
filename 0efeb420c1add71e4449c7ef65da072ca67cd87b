@@ -1,0 +1,4 @@
+Topic: zfs-storage E2E
+Decision: test 2 resolves the CI test disks from 'losetup -a' and selects that wizard row; it requires the footer button to be enabled and labelled 'Create' before clicking, waits for the wizard to close (or fails fast with the inline zpool error) and polls zpool ONLINE for 60s with last-output diagnostics.
+Rationale: CI artifacts (playwright-failure-zfs-storage error-context.md, runs 50764594087 / 50765089972) show the wizard still open on step 5 with 'cannot open /dev/loop0: Device or resource busy'. losetup -a in the failing job maps /dev/loop0 to /var/lib/snapd/snaps/core22_3177.snap (test disks on loop2-loop5), while the passing run 50764638711 has /dev/loop0 = /tmp/zfs-test-disks/disk1.img. The click was never swallowed and zpool was never slow: the app reported the real stderr at once, the test just never read it.
+Context: issue #156
