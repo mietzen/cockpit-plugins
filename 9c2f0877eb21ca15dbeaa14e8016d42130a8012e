@@ -1,0 +1,4 @@
+Topic: e2e-playwright-retries
+Decision: 'Upload E2E Test Failure Artifacts' uses if: always() (was failure()) so retried-but-eventually-green legs still ship test-results/; retries is now process.env.CI === "true" ? 2 : 0 (was truthy check).
+Rationale: With retries: 2 a test that fails once and passes on retry leaves the leg green, so failure() never fired and the flaky first attempt's trace/video was lost - the exact artifacts needed to diagnose flakes. GitHub Actions always exports the literal CI=true, so the strict compare keeps CI retries at 2 while CI="false"/CI=1/empty (local or unusual shells) stay at 0. Artifact name, path and retention are unchanged; install step and apt retry loop untouched.
+Context: issue #146 / PR #148 review nits / user instruction 2026-12-21
