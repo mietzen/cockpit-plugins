@@ -1,0 +1,4 @@
+Topic: code-server-cookie-contract-test
+Decision: test_frontend_cookie_matches_caddy_cookie parses the document.cookie template and asserts the invariants (cs_token name, encodeURIComponent value, /code-server/<uid>/ scoping, path shape == Caddy, SameSite=Lax, Secure, Max-Age=604800) instead of grepping for the literal "${uid}" spelling
+Rationale: the literal broke on any correct change that spells the uid differently (e.g. data.uid in #164); the contract it protects was never about the variable name
+Context: issue #164, PR #165 red Build & Package legs (test added in #162); mutation-checked - dropping Secure/Max-Age/encodeURIComponent, path "/" or renaming cs_token each fail, uid renamed to ${sessionUid}/${resolveUid()} passes
