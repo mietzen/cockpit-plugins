@@ -1,0 +1,4 @@
+Topic: code-server-frontend-session
+Decision: getCodeServerUrl() returns null without a resolved uid+token and no longer defaults to 1000; App.tsx fails closed (panel, no iframe, no cookie) only while no session was ever resolved, and treats a later failed/partial refresh as transient - it keeps the mounted workbench and cookie, leaves src untouched and shows a dismissible warning
+Rationale: guessing uid 1000 embedded another user's code-server (socket auth:none) and leaked their files/shell; but loadStatus() also runs on focus/visibilitychange, so tearing the iframe down on one transient error would destroy a live editor session and its unsaved state
+Context: issue #164, PR #165 review feedback; rebased on #162 so the cs_token cookie keeps Max-Age=604800
