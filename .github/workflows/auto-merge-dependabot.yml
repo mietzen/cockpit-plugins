@@ -1,0 +1,300 @@
+# Auto Merge Dependabot
+#
+# Why a GitHub App token is mandatory here (do NOT swap in secrets.GITHUB_TOKEN):
+#   1. GITHUB_TOKEN is not permitted to approve a pull request, so the
+#      `gh pr review --approve` step can never satisfy a required review.
+#   2. Pull requests opened with GITHUB_TOKEN have their CI held as
+#      `action_required`, so the checks never report a real result and
+#      auto-merge would never fire.
+# The App token (secrets.APP_ID / secrets.APP_PRIVATE_KEY) is a real identity:
+# it can approve, and the checks it triggers run normally. It is explicitly
+# scoped to contents + pull-requests below instead of inheriting every
+# permission the App happens to hold.
+#
+# Ported from mietzen/porkbun-ddns (.github/workflows/auto-merge-dependabot.yml),
+# identical in oisd-blocklist-mirror, then hardened for this repo.
+#
+# SECURITY MODEL — read this before changing anything:
+#   GitHub only disables a pending auto-merge request when someone WITHOUT
+#   write permission pushes to the head branch. A push by dependabot[bot] — or
+#   by any collaborator WITH write permission — does NOT disarm it. So the head
+#   can move while auto-merge stays armed, and no repository ruleset saves us
+#   (required_approving_review_count = 0, dismiss_stale_reviews_on_push = false).
+#   Three independent guards close that hole:
+#     1. `gh pr merge --auto --match-head-commit <head sha>` arms auto-merge
+#        pinned to the exact head inspected here. If the head moves afterwards,
+#        the pending auto-merge can no longer execute.
+#     2. Every head commit must be authored by dependabot[bot]; a dependabot
+#        event that carries foreign commits never arms. (Committer is NOT
+#        checked on purpose: dependabot commits are committed by GitHub's
+#        web-flow signer, so a committer check would block every bot PR.)
+#     3. The `disarm` job runs on every non-dependabot actor, for
+#        Dependabot-authored same-repo PRs, and disables auto-merge there. It
+#        lands in seconds while a fresh CI run on a new head takes minutes, so
+#        it also wins the race.
+#
+# TRIGGERS: `synchronize` is required for LIVENESS, not for safety. The pending
+#   auto-merge carries a head pin that AutoMergeRequest does not expose (no
+#   expectedHeadOid field), so a pin left on a superseded commit is invisible
+#   and would make the PR permanently unmergeable while every check stays
+#   green — the exact #140/#142 symptom. The arm step therefore never trusts an
+#   existing arming: it disables it and re-arms against the freshly verified
+#   head, and that disable-then-re-arm sequence has to run on every new head,
+#   which is what a `synchronize` event gives us.
+#
+# IDEMPOTENCY: every step reads state first (auto-merge armed? already
+#   approved? PR still open?) so a re-run on an already-armed PR is safe and
+#   never an avoidable red run, and a final step fails loudly if a PR is left
+#   unarmed.
+name: Auto Merge Dependabot
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+    branches:
+      - "main"
+
+permissions:
+  pull-requests: write
+  contents: write
+
+jobs:
+  auto-merge:
+    name: "Auto Merge Dependabot PR"
+    runs-on: ubuntu-26.04
+    # github.actor is the correct gate: it is the account that triggered this
+    # run. Do NOT switch to pull_request.user.login — that describes the PR
+    # author, not the actor, and would re-open the hijack path.
+    if: github.actor == 'dependabot[bot]'
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/create-github-app-token@v3
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Verify head commits are all authored by Dependabot
+        id: head_gate
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          authors=$(gh api --paginate "repos/${REPO}/pulls/${PR}/commits" \
+            --jq '.[] | .author.login // "unknown"')
+
+          if [ -z "${authors}" ]; then
+            echo "::error::PR #${PR} reported no commits; refusing to arm auto-merge."
+            exit 1
+          fi
+
+          foreign=$(printf '%s\n' "${authors}" | grep -vxF 'dependabot[bot]' || true)
+          if [ -n "${foreign}" ]; then
+            echo "::error::PR #${PR} head contains commits not authored by dependabot[bot]:"
+            printf '%s\n' "${foreign}" | while IFS= read -r who; do
+              echo "  - ${who}"
+            done
+            echo "trusted=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "All head commits authored by dependabot[bot]."
+          echo "trusted=true" >> "${GITHUB_OUTPUT}"
+
+      # A dependabot-actor run on a tainted head must undo any live arming.
+      - name: Disarm tainted head
+        if: steps.head_gate.outputs.trusted == 'false'
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+          if [ "${armed}" != "yes" ]; then
+            echo "PR #${PR} is not armed; nothing to disarm."
+            exit 0
+          fi
+          gh pr merge "${PR}" --disable-auto || echo "::warning::Could not disarm PR #${PR}; state re-checked by the disarm job."
+          echo "::warning::Disarmed PR #${PR} because its head is not entirely authored by dependabot."
+
+      - name: Enable Pull Request Automerge
+        id: arm
+        if: steps.head_gate.outputs.trusted == 'true'
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          state=$(gh pr view "${PR}" --json state --jq '.state')
+
+          if [ "${state}" != "OPEN" ]; then
+            echo "PR #${PR} is ${state}; nothing to arm."
+            exit 0
+          fi
+
+          # Stale-event check comes FIRST so a newer synchronize run always owns
+          # the head; arming from an older event would pin a superseded commit.
+          current_head=$(gh pr view "${PR}" --json headRefOid --jq '.headRefOid')
+          if [ "${current_head}" != "${HEAD_SHA}" ]; then
+            echo "::notice::Head moved ${HEAD_SHA} -> ${current_head}; skipping, a newer run will arm it."
+            echo "skipped_stale=true" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # LIVENESS: an existing auto-merge may be pinned to a superseded head.
+          # A Dependabot rebase is a write-permission force-push, which per
+          # GitHub's documented rule does NOT disarm auto-merge — it leaves the
+          # pin on the old commit, and AutoMergeRequest exposes no
+          # expectedHeadOid, so staleness is not observable. Never trust an
+          # existing arming: always drop it and re-arm against the verified
+          # head below.
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+          if [ "${armed}" = "yes" ]; then
+            echo "PR #${PR} is already armed; re-pinning to ${HEAD_SHA}."
+            # Tolerate the error: the server may have cancelled it already.
+            gh pr merge "${PR}" --disable-auto || true
+            if [ "$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')" = "yes" ]; then
+              echo "::error::Auto-merge is still enabled on PR #${PR} after --disable-auto; refusing to leave a stale pin in place."
+              exit 1
+            fi
+          fi
+
+          # --match-head-commit makes the pending auto-merge conditional on this
+          # exact head: any later push invalidates it instead of merging.
+          set +e
+          out=$(gh pr merge "${PR}" --squash --auto --match-head-commit "${HEAD_SHA}" 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "${out}"
+
+          if [ "${rc}" -eq 0 ]; then
+            exit 0
+          fi
+
+          # gh can exit non-zero because the PR became clean/merged underneath
+          # us. Only fail when the PR is genuinely still open and unarmed.
+          state=$(gh pr view "${PR}" --json state --jq '.state')
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+          if [ "${state}" = "MERGED" ] || [ "${armed}" = "yes" ]; then
+            echo "::warning::gh exited ${rc} but PR #${PR} is ${state} (armed=${armed}); continuing."
+            exit 0
+          fi
+
+          echo "::error::Could not arm auto-merge on PR #${PR} (exit ${rc})."
+          exit "${rc}"
+
+      - name: Auto approve
+        if: steps.head_gate.outputs.trusted == 'true'
+        # Best effort: the ruleset needs 0 approvals, so an approval hiccup must
+        # never skip the rest of the job.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+          APP_BOT: ${{ steps.generate-token.outputs.app-slug }}[bot]
+        run: |
+          set -euo pipefail
+          state=$(gh pr view "${PR}" --json state --jq '.state')
+          if [ "${state}" != "OPEN" ]; then
+            echo "PR #${PR} is ${state}; nothing to approve."
+            exit 0
+          fi
+
+          already=$(gh pr view "${PR}" --json reviews \
+            --jq "[.reviews[] | select(.author.login == \"${APP_BOT}\" and .state == \"APPROVED\")] | length")
+          if [ "${already}" -gt 0 ]; then
+            echo "${APP_BOT} already approved PR #${PR}; nothing to do."
+            exit 0
+          fi
+
+          gh pr review --approve "${PR}"
+
+      - name: Verify auto-merge is armed
+        if: always() && steps.head_gate.outputs.trusted == 'true' && steps.arm.outputs.skipped_stale != 'true'
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          state=$(gh pr view "${PR}" --json state --jq '.state')
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+          echo "PR #${PR}: state=${state} auto-merge=${armed}"
+
+          if [ "${state}" = "OPEN" ] && [ "${armed}" != "yes" ]; then
+            echo "::error::PR #${PR} is still OPEN and auto-merge is not armed. Check that APP_ID/APP_PRIVATE_KEY exist and that the App has contents+pull-requests write permission."
+            exit 1
+          fi
+
+  disarm:
+    name: "Disarm Non-Dependabot Push"
+    runs-on: ubuntu-26.04
+    # Fires for any actor that is not the bot — including collaborators WITH
+    # write permission, whose pushes do not disarm auto-merge themselves.
+    # Restricted to Dependabot-authored same-repo PRs so it never cancels an
+    # unrelated human PR's auto-merge or makes human PRs depend on the App
+    # secrets. Fork PRs are excluded: their heads cannot be pushed by our
+    # collaborators and the App installation cannot touch them anyway.
+    if: >-
+      github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/create-github-app-token@v3
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Disable auto-merge
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          state=$(gh pr view "${PR}" --json state --jq '.state')
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+
+          if [ "${state}" != "OPEN" ] || [ "${armed}" != "yes" ]; then
+            echo "PR #${PR}: state=${state} auto-merge=${armed}; nothing to disarm."
+            exit 0
+          fi
+
+          set +e
+          out=$(gh pr merge "${PR}" --disable-auto 2>&1)
+          rc=$?
+          set -e
+          printf '%s\n' "${out}"
+
+          if [ "${rc}" -eq 0 ]; then
+            echo "Auto-merge disabled for PR #${PR}."
+            exit 0
+          fi
+
+          # Someone may have disarmed it between our read and this call. That is
+          # the desired end state, so treat it as success: state wins over the
+          # wording of the API error.
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+          if [ "${armed}" != "yes" ]; then
+            echo "Auto-merge is already off for PR #${PR}; nothing to disarm."
+            exit 0
+          fi
+          if printf '%s\n' "${out}" | grep -qiE 'auto.?merge is not enabled|not set to auto-?merge'; then
+            echo "Auto-merge was already disabled for PR #${PR}."
+            exit 0
+          fi
+
+          echo "::error::Could not disable auto-merge on PR #${PR} (exit ${rc})."
+          exit "${rc}"
