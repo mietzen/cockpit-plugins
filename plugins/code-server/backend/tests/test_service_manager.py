@@ -1,7 +1,9 @@
+import json
 import os
 import pwd
 import subprocess
 import tempfile
+from pathlib import Path
 import pytest
 from unittest.mock import patch, MagicMock
 from backend.service_manager import (
@@ -276,15 +278,26 @@ def test_manage_service_invalid_action():
 
 
 def test_read_pinned_version():
+    # Version literals are intentionally absent: the expected values are read
+    # from upstream.json at test time. The automated upstream-sync PRs only
+    # rewrite that file, so hardcoding a pin here would fail CI on every bump.
+    # This test pins the parser contract (echo the configured pin verbatim),
+    # not the current pin values, which upstream.json owns.
     fallback = "0.0.0"
+    upstream_json = Path(__file__).resolve().parents[2] / "upstream.json"
+    packages = json.loads(upstream_json.read_text(encoding="utf-8"))["packages"]
+    expected = {pkg["name"]: pkg["version"] for pkg in packages}
 
-    cs_ver = read_pinned_version("code-server", fallback=fallback)
-    assert cs_ver != fallback
-    assert cs_ver == "4.139.1"
+    # service_manager resolves these package names at import time; if the
+    # manifest ever dropped one, the loop below would silently stop covering it.
+    assert {"code-server", "caddy"} <= set(expected)
 
-    caddy_ver = read_pinned_version("caddy", fallback=fallback)
-    assert caddy_ver != fallback
-    assert caddy_ver == "2.11.7"
+    for name, version in expected.items():
+        assert version != fallback
+        assert read_pinned_version(name, fallback=fallback) == version
+
+    # Unknown package names must still yield the caller-supplied fallback.
+    assert read_pinned_version("not-a-real-package", fallback=fallback) == fallback
 
 
 def test_user_sock_dir_perms():
