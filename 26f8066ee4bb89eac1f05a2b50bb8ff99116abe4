@@ -1,0 +1,4 @@
+Topic: e2e-playwright-retries
+Decision: retries: process.env.CI ? 2 : 0 in playwright.config.ts; timeout, workers and expect.timeout unchanged.
+Rationale: Absorbs residual test-level flakiness in CI while local runs stay strict at 0 retries. trace stays 'on-first-retry' and video 'retain-on-failure', so artifacts for retried failures are still uploaded by the existing failure-artifact step. Verified at runtime: project retries resolve to 2 with CI=1 and 0 without CI.
+Context: issue #146 / user instruction 2026-12-21
