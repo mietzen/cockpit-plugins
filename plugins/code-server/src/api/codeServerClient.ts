@@ -4,6 +4,24 @@ declare const cockpit: any;
 
 const HELPER_PATH = "/usr/libexec/cockpit-code-server/code_server_helper.py";
 
+/**
+ * Dev-only session fixture. Injected exclusively by the `!isCockpitAvailable()`
+ * branch of getStatus (i.e. `npm run dev`), never by a cockpit-path answer.
+ */
+const DEV_MOCK_SESSION = {
+  user: "mock-user",
+  uid: 4242,
+  token: "mock-session-token",
+} as const;
+
+/**
+ * UI fixture for the no-bridge case only (`npm run dev`, no cockpit object).
+ *
+ * It deliberately carries NO user/uid/token: a status fallback that names a
+ * session is the #164 bug class - the UI would write `cs_token` and render an
+ * iframe for an account the backend never named. A real cockpit answer is
+ * mandatory (see getStatus), and without a session the UI fails closed.
+ */
 export const DEFAULT_MOCK_STATUS: CodeServerStatus = {
   status: "ok",
   binary: {
@@ -75,7 +93,9 @@ export class CodeServerClient {
 
   async getStatus(username?: string): Promise<CodeServerStatus> {
     if (!this.isCockpitAvailable()) {
-      return DEFAULT_MOCK_STATUS;
+      // Dev-only: no bridge to ask, so hand the UI a fixture (with a fake
+      // session) just so the layout can be previewed.
+      return { ...DEFAULT_MOCK_STATUS, ...DEV_MOCK_SESSION };
     }
 
     const user = username || (await this.getCurrentUser());
@@ -85,7 +105,17 @@ export class CodeServerClient {
     }
 
     const res = await this.executeHelper(args, "require");
-    return res || DEFAULT_MOCK_STATUS;
+    // Invariant: inside Cockpit the helper answer is authoritative. A missing or
+    // non-object answer (null/0/""/false/[]) must THROW, never fall back to a
+    // mock: a fixture carries uid+token, so returning one would write a
+    // cs_token cookie and render an iframe for an account the backend never
+    // named. Throwing makes App fail closed (or warn, when a session was
+    // already resolved in this mount).
+    if (!res || typeof res !== "object" || Array.isArray(res)) {
+      throw new Error("code-server helper returned no status object");
+    }
+
+    return res as CodeServerStatus;
   }
 
   async serviceAction(

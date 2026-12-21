@@ -28,8 +28,14 @@ export interface CodeServerConfigData {
 export interface CodeServerStatus {
   status: "ok" | "error";
   user?: string;
-  uid?: number;
+  /** The helper's uid; number from JSON, string only in fixtures. */
+  uid?: number | string;
   token?: string;
+  /**
+   * Machine-readable failure code from the helper (e.g. "user-unresolved" when
+   * the backend could not identify the session account and refused to guess).
+   */
+  code?: string;
   binary: BinaryInfo;
   service: ServiceInfo;
   config: CodeServerConfigData;
@@ -44,17 +50,10 @@ export interface CommandResult {
   output?: string;
 }
 
-export const getCodeServerUrl = (
-  uid?: number | string | null,
-  token?: string | null,
-): string => {
-  const effectiveUid = uid ?? 1000;
-  const baseUrl = `/code-server/${effectiveUid}/`;
-
-  if (token) {
-    return `${baseUrl}?token=${encodeURIComponent(token)}`;
-  }
-
-  return baseUrl;
-};
-
+/** Reason why the UI refused to load a workbench. */
+export interface SessionError {
+  /** Backend `error` text or the thrown error message. */
+  error?: string;
+  /** Backend `code`, e.g. "user-unresolved". */
+  code?: string;
+}
