@@ -1,0 +1,4 @@
+Topic: upstream-sync-workflows
+Decision: Reuse the remote branch when present, treat an unchanged pin as a successful no-op, update an existing OPEN PR via gh pr edit, and prune sibling chore/update-<package>-v* branches older than the new version (max 50, exact prefix + dotted-version guard).
+Rationale: Nine stale branches had piled up because every failed run force-pushed a new branch and never opened a PR; a re-run must be green and leave at most one branch per package. A closed PR is never resurrected: only state OPEN is edited, otherwise a fresh PR is created.
+Context: issue #151; historical stale branches chore/update-code-server-v4.14x.0 and chore/update-caddy-v2.11.9 deleted by the orchestrator.
