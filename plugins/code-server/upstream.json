@@ -2,7 +2,7 @@
   "packages": [
     {
       "name": "code-server",
-      "version": "4.139.1",
+      "version": "4.151.0",
       "repo": "coder/code-server",
       "archs": [
         "amd64",
