@@ -1,4 +1,4 @@
-import { test, expect, Page, Frame } from "@playwright/test";
+import { test, expect, Page, Frame, Locator } from "@playwright/test";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -363,69 +363,133 @@ test.describe.serial("Cockpit File Sharing Plugin Comprehensive E2E Suite", () =
 
   test("11. Samba User Lifecycle & Password Management", async () => {
     const frame = await getFrame();
+
+    // All PatternFly v5 dialogs (add user / set password / delete user) render as a portaled role="dialog".
+    const modalBox = frame.locator("[role='dialog'], .pf-v6-c-modal-box, .pf-v5-c-modal-box");
+
+    /**
+     * Opens a Samba user row action menu and clicks one of its items.
+     *
+     * PatternFly v5 portals these dropdowns into document.body (popperProps.appendTo, see AGENTS.md
+     * "Portaling Dropdowns"). While the menu opens, the popper mounts, measures and re-positions over
+     * the next frames and React may swap the item node in the process. The old code probed the item
+     * with a blind isVisible({ timeout }) and clicked immediately, which lost that race: Playwright
+     * reported "element is not stable", then "element was detached from the DOM", retried until the
+     * 60s test budget was gone and the page was torn down. expect()/waitFor() retry *and* re-resolve
+     * the locator, which makes the interaction deterministic instead of timing-dependent.
+     */
+    const clickUserMenuItem = async (row: Locator, itemName: RegExp): Promise<void> => {
+      const toggle = row.locator("button[aria-label='User actions']").first();
+      await expect(toggle).toBeVisible({ timeout: 5000 });
+      await toggle.click({ timeout: 5000 });
+
+      const item = frame.getByRole("menuitem", { name: itemName }).first();
+      await expect(item).toBeAttached({ timeout: 5000 });
+      await item.waitFor({ state: "visible", timeout: 5000 });
+
+      // Single settle wait, tied to the menu-*open* action above (not to the click). No animation is
+      // involved: PatternFly's Popper defaults animationDuration/entryDelay/exitDelay to 0 and
+      // Dropdown does not override them. The item still moves for a few frames because Popper.js
+      // applies the measured position asynchronously after mount, and Playwright's stability check
+      // samples the rect during that window.
+      await page.waitForTimeout(250);
+
+      try {
+        await item.click({ timeout: 5000 });
+      } catch {
+        // If the popper keeps re-laying-out (preventOverflow on an appended portal) the stability
+        // gate never opens. The item is asserted attached and visible at this point, so click its
+        // centre without that gate; the dialog assertions below still prove the real handler ran.
+        await item.click({ force: true, timeout: 5000 });
+      }
+      // Menu must close once the item was activated, otherwise the next open would target a stale popper.
+      await expect(item).toBeHidden({ timeout: 5000 });
+    };
+
+    // --- Add SMB user ---------------------------------------------------------
     await frame.locator("button[role='tab']:has-text('Samba Users'), button:has-text('Samba Users')").first().click();
 
-    // Click Add user
-    const addUserBtn = frame.locator("button:visible:has-text('Add SMB user'), button:visible:has-text('Add user')").or(frame.getByRole("button", { name: /Add (SMB )?user/i })).first();
+    const addUserBtn = frame.getByRole("button", { name: /Add (SMB )?user/i }).first();
+    await expect(addUserBtn).toBeVisible({ timeout: 10000 });
     await addUserBtn.click();
-    await expect(frame.locator("[role='dialog'], .pf-v6-c-modal-box, .pf-v5-c-modal-box")).toBeVisible({ timeout: 5000 });
 
-    const userInput = frame.locator("input#add-username, select#add-username").first();
-    if (await userInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-      if ((await userInput.evaluate((el) => el.tagName)) === "INPUT") {
-        await userInput.fill("runner");
+    const addDialog = modalBox.filter({ hasText: /Add Samba User/ }).first();
+    await expect(addDialog).toBeVisible({ timeout: 10000 });
+
+    // The username field is a <select> of local Unix users when the host has any, otherwise a text
+    // input. Resolve the concrete account once and reuse it for every assertion further down.
+    const userField = addDialog.locator("select#add-username, input#add-username").first();
+    await expect(userField).toBeVisible({ timeout: 5000 });
+
+    let smbUser: string;
+    if ((await userField.evaluate((el) => el.tagName)) === "SELECT") {
+      const userSelect = addDialog.locator("select#add-username").first();
+      const options = (await userSelect.locator("option").allTextContents()).map((o) => o.trim()).filter(Boolean);
+      // Prefer the CI runner account, otherwise take the first offered Unix user.
+      smbUser = options.includes("runner") ? "runner" : options[0];
+      if (!smbUser) {
+        throw new Error("Add Samba User modal offered no Unix users to select");
       }
+      await userSelect.selectOption(smbUser);
+      await expect(userSelect).toHaveValue(smbUser);
+    } else {
+      smbUser = "runner";
+      await userField.fill(smbUser);
+      await expect(userField).toHaveValue(smbUser);
     }
-    const passInput = frame.locator("input#add-password").first();
-    await passInput.fill("password123");
-    const confirmPass = frame.locator("input#add-confirm-password").first();
-    await confirmPass.fill("password123");
 
-    const saveUserBtn = frame.locator("[role='dialog'] button:has-text('Add SMB User'), [role='dialog'] button:has-text('Add SMB user'), [role='dialog'] button:has-text('Add user'), .pf-v6-c-modal-box button:has-text('Add user')").first();
+    await addDialog.locator("input#add-password").fill("password123");
+    await addDialog.locator("input#add-confirm-password").fill("password123");
+
+    const saveUserBtn = addDialog.getByRole("button", { name: /Add SMB User/i }).first();
+    await expect(saveUserBtn).toBeEnabled({ timeout: 5000 });
     await saveUserBtn.click();
-    await expect(frame.locator("[role='dialog'], .pf-v6-c-modal-box, .pf-v5-c-modal-box")).toHaveCount(0, { timeout: 10000 });
+    await expect(addDialog).toHaveCount(0, { timeout: 10000 });
 
-    // Open Change Password modal
-    const userRow = frame.locator("tr", { hasText: "runner" }).or(frame.locator("tr", { hasText: "test-user" })).first();
-    const userToggle = userRow.locator("button[aria-label='User actions']").first();
-    if (await userToggle.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await userToggle.click();
-      const pwdOption = frame.getByRole("menuitem", { name: /Change password/ }).or(frame.getByText("Change password")).first();
-      if (await pwdOption.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await pwdOption.click();
-        await frame.locator("input#set-password").fill("newpassword123");
-        await frame.locator("input#set-confirm-password").fill("newpassword123");
-        await frame.locator("[role='dialog'] button:has-text('Update password'), .pf-v6-c-modal-box button:has-text('Update password')").first().click();
-        await expect(frame.locator("[role='dialog'], .pf-v6-c-modal-box, .pf-v5-c-modal-box")).toHaveCount(0, { timeout: 10000 });
-      }
-    }
+    const userRow = frame.locator("tr", { hasText: smbUser }).first();
+    await expect(userRow).toBeVisible({ timeout: 10000 });
 
-    // Delete user modal
-    const userRow2 = frame.locator("tr", { hasText: "runner" }).first();
-    const userToggle2 = userRow2.locator("button[aria-label='User actions']").first();
-    if (await userToggle2.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await userToggle2.click();
-      const delOption = frame.getByRole("menuitem", { name: /Delete Samba user/ }).or(frame.getByText("Delete Samba user")).first();
-      if (await delOption.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await delOption.click();
-        const confirmDel = frame.locator("[role='dialog'] button:has-text('Delete user'), .pf-v6-c-modal-box button:has-text('Delete user')").first();
-        if (await confirmDel.isVisible({ timeout: 2000 }).catch(() => false)) {
-          await confirmDel.click();
-          await expect(frame.locator("[role='dialog'], .pf-v6-c-modal-box, .pf-v5-c-modal-box")).toHaveCount(0, { timeout: 10000 });
-        }
-      }
-    }
+    // --- Change password (the UI label of this action is "Set password") ------
+    await clickUserMenuItem(userRow, /Set password|Change password/i);
 
-    // Switch to User Access Matrix subtab and search
+    const passwdDialog = modalBox.filter({ hasText: /Set Password for/i }).first();
+    await expect(passwdDialog).toBeVisible({ timeout: 10000 });
+    await passwdDialog.locator("input#set-password").fill("newpassword123");
+    await passwdDialog.locator("input#set-confirm-password").fill("newpassword123");
+
+    const updatePassBtn = passwdDialog.getByRole("button", { name: /Update password/i }).first();
+    await expect(updatePassBtn).toBeEnabled({ timeout: 5000 });
+    await updatePassBtn.click();
+    await expect(passwdDialog).toHaveCount(0, { timeout: 10000 });
+
+    // --- Delete the SMB user (menu item and modal confirm button share the label) ---
+    await clickUserMenuItem(userRow, /Delete Samba user/i);
+
+    const deleteDialog = modalBox.filter({ hasText: /Delete Samba User/i }).first();
+    await expect(deleteDialog).toBeVisible({ timeout: 10000 });
+
+    const confirmDel = deleteDialog.getByRole("button", { name: /Delete Samba user/i }).first();
+    await expect(confirmDel).toBeEnabled({ timeout: 5000 });
+    await confirmDel.click();
+    await expect(deleteDialog).toHaveCount(0, { timeout: 10000 });
+    // The passdb entry is gone, so the table row must disappear as well.
+    await expect(userRow).toHaveCount(0, { timeout: 10000 });
+
+    // --- User Access Matrix subtab and search ---------------------------------
     const matrixTab = frame.getByRole("tab", { name: /User Access Matrix/ }).first();
-    if (await matrixTab.isVisible({ timeout: 3000 }).catch(() => false)) {
-      await matrixTab.click();
-      const searchInput = frame.locator("input[placeholder*='Search'], input[aria-label*='Search']").first();
-      if (await searchInput.isVisible({ timeout: 2000 }).catch(() => false)) {
-        await searchInput.fill("test-user");
-        await page.waitForTimeout(300);
-      }
-    }
+    await expect(matrixTab).toBeVisible({ timeout: 5000 });
+    await matrixTab.click();
+    await expect(matrixTab).toHaveAttribute("aria-selected", "true", { timeout: 5000 });
+
+    const matrixTable = frame.locator("table[aria-label='User Access Matrix Table']").first();
+    await expect(matrixTable).toBeVisible({ timeout: 5000 });
+
+    const searchInput = frame.locator("input[placeholder*='Search'], input[aria-label*='Search']").first();
+    await expect(searchInput).toBeVisible({ timeout: 5000 });
+    await searchInput.fill("test-user");
+    await expect(searchInput).toHaveValue("test-user");
+    // A filtered matrix always renders a row: either the match or the "no data" placeholder.
+    await expect(matrixTable.locator("tbody tr").first()).toBeVisible({ timeout: 5000 });
   });
 
   test("12. Global Settings and Ansible Markers Modification", async () => {
@@ -997,6 +1061,10 @@ test.describe.serial("Cockpit File Sharing Plugin Comprehensive E2E Suite", () =
         }
       }
 
+      // Contract note (see test 11): test 11 really removes the "runner" entry from the Samba passdb,
+      // so this delete now consumes the first remaining row ("test-user") instead of a leftover. The
+      // change is passdb-only (smbpasswd -x): the Unix account and the Cockpit login are unaffected,
+      // and nothing after this block may hard-assert on the deleted Samba user.
       await userKebab.click({ timeout: 1000 }).catch(() => {});
       await page.waitForTimeout(200);
       const deleteUserItem = frame.locator("button[role='menuitem']:has-text('Delete Samba user'), button.pf-v6-c-menu__item:has-text('Delete Samba user'), button.pf-v5-c-menu__item:has-text('Delete Samba user')").first();
