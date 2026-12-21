@@ -29,7 +29,7 @@ REVERSE_PROXY_TARGET = (
 REVERSE_PROXY_FALLBACK = (
     "reverse_proxy unix//run/code-server/{re.cs.uid}/code-server.sock unix//run/code-server/{re.cs.uid}.sock"
 )
-EXPECTED_TMPFILES_PERM = "1777"
+EXPECTED_TMPFILES_PERM = "0755"
 VALID_TOKEN_MATCHER = "@valid_token"
 QUERY_TOKEN_MATCHER = "@valid_query_token"
 TOKENS_ROOT_DIR = "root /run/code-server/{re.cs.uid}/tokens"
@@ -94,10 +94,15 @@ def test_caddy_socket_target():
 
 
 def test_tmpfiles_permission():
-    """Verify runtime directory has sticky bit permissions for multi-user safety."""
-    content = TMPFILES_PATH.read_text(encoding="utf-8")
+    """Parent only, 0755 root:root - never 1777 (CWE-59 precondition)."""
+    directives = [
+        line
+        for line in TMPFILES_PATH.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
 
-    assert EXPECTED_TMPFILES_PERM in content
+    assert directives == [f"d /run/code-server {EXPECTED_TMPFILES_PERM} root root -"]
+    assert "1777" not in "\n".join(directives)
 
 
 def test_caddy_socket_fallback():

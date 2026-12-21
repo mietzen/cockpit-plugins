@@ -168,6 +168,14 @@ CONTROL_EOF
             mkdir -p "$STAGE_DIR/usr/lib/tmpfiles.d"
             cp "${PLUGIN_DIR}/packaging/tmpfiles/cockpit-code-server.conf" "$STAGE_DIR/usr/lib/tmpfiles.d/"
         fi
+        # Drop-in for the upstream template unit: fixes the boot-order EACCES on
+        # /run/code-server/<uid> (see packaging/systemd/code-server@.service.d/).
+        if [ -f "${PLUGIN_DIR}/packaging/systemd/code-server@.service.d/10-cockpit-code-server.conf" ]; then
+            mkdir -p "$STAGE_DIR/etc/systemd/system/code-server@.service.d"
+            cp "${PLUGIN_DIR}/packaging/systemd/code-server@.service.d/10-cockpit-code-server.conf" \
+               "$STAGE_DIR/etc/systemd/system/code-server@.service.d/10-cockpit-code-server.conf"
+            chmod 644 "$STAGE_DIR/etc/systemd/system/code-server@.service.d/10-cockpit-code-server.conf"
+        fi
         if [ -f "${PLUGIN_DIR}/packaging/pam/cockpit-code-server" ]; then
             mkdir -p "$STAGE_DIR/usr/share/pam-configs"
             cp "${PLUGIN_DIR}/packaging/pam/cockpit-code-server" "$STAGE_DIR/usr/share/pam-configs/"

@@ -19,6 +19,8 @@ from backend.service_manager import (
     get_or_create_user_token,
 )
 from backend.config_manager import UserResolutionError
+from backend import service_manager
+import stat
 
 
 def test_get_binary_info_not_installed():
@@ -301,47 +303,45 @@ def test_read_pinned_version():
     assert read_pinned_version("not-a-real-package", fallback=fallback) == fallback
 
 
-def test_user_sock_dir_perms():
-    fake_pw = pwd.struct_passwd(("alice", "x", 1001, 1001, "Alice", "/home/alice", "/bin/bash"))
-    dirs_created = {}
-    chown_calls = {}
-
-    def mock_makedirs(path, mode=0o777, exist_ok=False):
-        dirs_created[path] = mode
-
-    def mock_chmod(path, mode):
-        dirs_created[path] = mode
-
-    def mock_chown(path, uid, gid):
-        chown_calls[path] = (uid, gid)
+def test_user_sock_dir_perms(tmp_path):
+    """Runtime dirs: 0755 root:root parent, 0700 user dir (real filesystem)."""
+    base = tmp_path / "run-code-server"
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_pw = pwd.struct_passwd(("alice", "x", 1001, 1001, "Alice", str(home), "/bin/bash"))
 
     with patch("pwd.getpwnam", return_value=fake_pw), \
          patch("backend.service_manager.resolve_username", return_value="alice"), \
-         patch("os.makedirs", side_effect=mock_makedirs), \
-         patch("os.chmod", side_effect=mock_chmod), \
-         patch("os.chown", side_effect=mock_chown), \
-         patch("os.path.isdir", return_value=True), \
-         patch("builtins.open", MagicMock()):
+         patch.object(service_manager, "RUN_CODE_SERVER_BASE_DIR", str(base)), \
+         patch("os.fchown") as mock_fchown, \
+         patch("os.fchmod") as mock_fchmod:
         ensure_user_dir_permissions("alice")
 
-    assert dirs_created.get("/run/code-server") == 0o755
-    assert dirs_created.get("/run/code-server/1001") == 0o700
-    assert chown_calls.get("/run/code-server/1001") == (1001, 1001)
+    user_dir = base / "1001"
+    assert stat.S_IMODE(base.stat().st_mode) == 0o755
+    assert stat.S_IMODE(user_dir.stat().st_mode) == 0o700
+    assert [c.args[1] for c in mock_fchmod.call_args_list] == [0o755, 0o700]
+    assert [c.args[1:] for c in mock_fchown.call_args_list] == [(0, 0), (1001, 1001)]
 
 
 def test_get_or_create_token(tmp_path):
     fake_pw = pwd.struct_passwd(("alice", "x", 1001, 1002, "Alice", "/home/alice", "/bin/bash"))
     chown_calls = []
+    fchown_calls = []
 
     def mock_chown(path, uid, gid):
         chown_calls.append((str(path), uid, gid))
+
+    def mock_fchown(fd, uid, gid):
+        fchown_calls.append((uid, gid))
 
     base_dir = tmp_path / "run_code_server"
     with patch("pwd.getpwnam", return_value=fake_pw), \
          patch("backend.service_manager.resolve_username", return_value="alice"), \
          patch("backend.service_manager.get_user_uid", return_value=1001), \
          patch("backend.service_manager.RUN_CODE_SERVER_BASE_DIR", str(base_dir)), \
-         patch("os.chown", side_effect=mock_chown):
+         patch("os.chown", side_effect=mock_chown), \
+         patch("os.fchown", side_effect=mock_fchown):
 
         token1 = get_or_create_user_token("alice")
         assert token1 and len(token1) >= 32
@@ -361,8 +361,10 @@ def test_get_or_create_token(tmp_path):
         # Check tokens/<token> file mode (0600)
         assert oct(token_sym_file.stat().st_mode & 0o777) == "0o600"
 
-        # Verify chown calls targeted 1001:1002
-        assert (str(tokens_dir), 1001, 1002) in chown_calls
+        # Directory ownership is applied to the descriptor (never through a
+        # path): parent 0:0, then the user dir and the tokens dir as 1001:1002.
+        assert fchown_calls == [(0, 0), (1001, 1002), (1001, 1002)]
+        # Verify file chown calls targeted 1001:1002
         assert (str(token_file), 1001, 1002) in chown_calls
         assert (str(token_sym_file), 1001, 1002) in chown_calls
 
@@ -914,3 +916,206 @@ def test_install_code_server_resolves_user_before_any_package_manager_work():
         mock_which.assert_not_called()
         mock_run.assert_not_called()
         mock_manage.assert_not_called()
+
+
+REBUILT_USER = "nils"
+RESET_FAILED = "reset-failed"
+
+
+def _recording_run(calls, reset_rc=0, start_rc=0, raise_on_reset=False):
+    """subprocess.run stand-in that records every systemctl invocation."""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        proc = MagicMock()
+        proc.stdout = ""
+        proc.stderr = ""
+        if cmd[:2] == ["systemctl", RESET_FAILED]:
+            if raise_on_reset:
+                raise subprocess.SubprocessError("reset-failed exploded")
+            proc.returncode = reset_rc
+            proc.stderr = "unknown unit" if reset_rc else ""
+            return proc
+        proc.returncode = start_rc
+        proc.stderr = "Job for code-server@nils.service failed." if start_rc else ""
+        return proc
+
+    return fake_run
+
+
+def test_manage_service_resets_failed_before_start():
+    """A rate-limited unit ("Start request repeated too quickly") must be retryable."""
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls)):
+        res = manage_service("start", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls[0][:3] == ["systemctl", RESET_FAILED, f"code-server@{REBUILT_USER}.service"]
+    assert calls[1][:3] == ["systemctl", "start", f"code-server@{REBUILT_USER}.service"]
+    assert len(calls) == 2
+
+
+def test_manage_service_resets_failed_before_restart():
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls)):
+        res = manage_service("restart", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls[0][:2] == ["systemctl", RESET_FAILED]
+    assert calls[1][:3] == ["systemctl", "restart", f"code-server@{REBUILT_USER}.service"]
+
+
+@pytest.mark.parametrize("reset_rc,raise_on_reset", [(1, False), (0, True)])
+def test_manage_service_reset_failed_failure_does_not_abort_start(reset_rc, raise_on_reset):
+    """reset-failed is a best-effort no-op on healthy units: never block the start."""
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run",
+               side_effect=_recording_run(calls, reset_rc=reset_rc, raise_on_reset=raise_on_reset)):
+        res = manage_service("start", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls[1][:3] == ["systemctl", "start", f"code-server@{REBUILT_USER}.service"]
+
+
+def test_manage_service_still_reports_start_failure_after_reset_failed():
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls, start_rc=1)):
+        res = manage_service("start", REBUILT_USER)
+
+    assert res["success"] is False
+    assert "code-server@nils.service failed" in res["error"]
+
+
+def test_manage_service_stop_does_not_reset_failed():
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls)):
+        res = manage_service("stop", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls == [["systemctl", "stop", f"code-server@{REBUILT_USER}.service"]]
+
+
+# --- CWE-59: the root-side helper must never chmod/chown through a symlink ---
+
+RUN_DIR_UID = 1000
+
+
+def _pw(uid=RUN_DIR_UID, gid=RUN_DIR_UID, home="/home/testuser", name="testuser"):
+    return pwd.struct_passwd((name, "x", uid, gid, "Test User", home, "/bin/bash"))
+
+
+def test_ensure_user_dir_permissions_refuses_symlinked_user_run_dir(tmp_path):
+    """'<uid> -> /etc' planted in the runtime dir must not be followed."""
+    base = tmp_path / "run-code-server"
+    base.mkdir()
+    os.chmod(base, 0o755)
+    target = tmp_path / "etc-like"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    link = base / str(RUN_DIR_UID)
+    link.symlink_to(target, target_is_directory=True)
+
+    with patch.object(service_manager, "RUN_CODE_SERVER_BASE_DIR", str(base)), \
+         patch("pwd.getpwnam", return_value=_pw(home=str(home))), \
+         patch("backend.service_manager.resolve_username", return_value="testuser"), \
+         patch("os.fchown") as mock_fchown, \
+         patch("os.fchmod") as mock_fchmod:
+        ensure_user_dir_permissions("testuser")
+
+    # Only the real, root-owned parent was (re)asserted: 0755 / 0:0.
+    assert [c.args[1] for c in mock_fchmod.call_args_list] == [0o755]
+    assert [c.args[1:] for c in mock_fchown.call_args_list] == [(0, 0)]
+    # The victim directory kept its mode/owner and the symlink was not replaced.
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    assert link.is_symlink()
+
+
+def test_get_or_create_user_token_refuses_symlinked_tokens_dir(tmp_path):
+    """The token dir lives inside a user-owned 0700 dir, so it is user-controlled."""
+    base = tmp_path / "run-code-server"
+    user_dir = base / str(RUN_DIR_UID)
+    user_dir.mkdir(parents=True)
+    os.chmod(user_dir, 0o700)
+    target = tmp_path / "etc-like"
+    target.mkdir()
+    os.chmod(target, 0o755)
+    (user_dir / "tokens").symlink_to(target, target_is_directory=True)
+
+    with patch.object(service_manager, "RUN_CODE_SERVER_BASE_DIR", str(base)), \
+         patch("pwd.getpwnam", return_value=_pw()), \
+         patch("backend.service_manager.resolve_username", return_value="testuser"), \
+         patch("os.fchown") as mock_fchown, \
+         patch("os.fchmod") as mock_fchmod:
+        token = get_or_create_user_token("testuser")
+
+    assert token
+    # Parent (0755 root) and user dir (0700) only; the planted "tokens" link is never opened.
+    assert [c.args[1] for c in mock_fchmod.call_args_list] == [0o755, 0o700]
+    assert [c.args[1:] for c in mock_fchown.call_args_list] == [(0, 0), (RUN_DIR_UID, RUN_DIR_UID)]
+    assert stat.S_IMODE(target.stat().st_mode) == 0o755
+    # Nothing was written into (or through) the planted symlink.
+    assert list(target.iterdir()) == []
+    # The token file itself still lands next to it, in the real user dir.
+    assert (user_dir / "token").is_file()
+
+
+def test_home_walk_skips_planted_symlinks(tmp_path):
+    """~/.config/code-server is user-writable: a symlink there must not be chowned."""
+    home = tmp_path / "home"
+    cfg = home / ".config" / "code-server"
+    cfg.mkdir(parents=True)
+    victim = tmp_path / "victim.txt"
+    victim.write_text("root-owned")
+    os.chmod(victim, 0o644)
+    (cfg / "planted").symlink_to(victim)
+
+    with patch.object(service_manager, "RUN_CODE_SERVER_BASE_DIR", str(tmp_path / "run")), \
+         patch("pwd.getpwnam", return_value=_pw(home=str(home))), \
+         patch("backend.service_manager.resolve_username", return_value="testuser"), \
+         patch("os.fchown"), patch("os.fchmod"), \
+         patch("os.chown") as mock_chown, \
+         patch("os.chmod") as mock_chmod:
+        ensure_user_dir_permissions("testuser")
+
+    assert all(str(c.args[0]) != str(victim) for c in mock_chown.call_args_list)
+    assert all(str(c.args[0]) != str(victim) for c in mock_chmod.call_args_list)
+    assert stat.S_IMODE(victim.stat().st_mode) == 0o644
+
+
+def test_module_also_loads_outside_a_package():
+    """code_server_helper.py runs as a script and imports these modules absolutely.
+
+    That is the production import path (/usr/libexec/cockpit-code-server), so the
+    ImportError fallbacks must keep working for every backend module.
+    """
+    import importlib
+    import sys
+
+    loaded = []
+    for name in ("runtime_dir", "service_manager"):
+        sys.modules.pop(name, None)
+        loaded.append(importlib.import_module(name))
+
+    assert loaded[1].RUN_CODE_SERVER_BASE_DIR == service_manager.RUN_CODE_SERVER_BASE_DIR
+    assert loaded[0].ensure_dir is not None
