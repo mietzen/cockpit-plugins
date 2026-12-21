@@ -6,6 +6,13 @@ const HELPER_PATH = "/usr/libexec/cockpit-code-server/code_server_helper.py";
 
 export const DEFAULT_MOCK_STATUS: CodeServerStatus = {
   status: "ok",
+  // Dev-only fixture, used when the cockpit bridge is absent (`npm run dev`).
+  // This is NOT a fallback for a missing backend answer: inside Cockpit the
+  // helper response is authoritative and the UI fails closed (no iframe, no
+  // cookie) whenever it carries no uid/token.
+  user: "mock-user",
+  uid: 4242,
+  token: "mock-session-token",
   binary: {
     installed: true,
     version: "4.96.4",

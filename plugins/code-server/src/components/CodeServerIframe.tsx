@@ -26,6 +26,28 @@ export const CodeServerIframe: React.FC<CodeServerIframeProps> = ({
   const isRunning = status.service.active;
   const targetUrl = getCodeServerUrl(status.uid, status.token);
 
+  // Fail closed, defence in depth: getCodeServerUrl returns null when the
+  // backend has not named a session user/token. Never render an iframe (or a
+  // standalone link) for a guessed account — that embeds another user's
+  // workbench. The caller shows the actionable panel; this guard keeps the
+  // iframe unrendered (src cleared) if that gate is ever bypassed.
+  if (!targetUrl) {
+    return (
+      <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "80vh" }}>
+        <EmptyState>
+          <EmptyStateHeader
+            titleText="Could not determine the VS Code Server instance"
+            headingLevel="h2"
+            icon={<EmptyStateIcon icon={ExclamationTriangleIcon} />}
+          />
+          <EmptyStateBody>
+            The backend did not return a session user, so no workbench was loaded.
+          </EmptyStateBody>
+        </EmptyState>
+      </div>
+    );
+  }
+
   if (!isRunning) {
     return (
       <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "80vh" }}>

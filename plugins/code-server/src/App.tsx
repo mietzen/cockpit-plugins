@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import "@patternfly/react-core/dist/styles/base.css";
 import "@cockpit-plugins/common/src/styles/cockpit-theme.css";
 import {
@@ -10,15 +10,32 @@ import {
 } from "@patternfly/react-core";
 import { useCockpitTheme } from "@cockpit-plugins/common";
 
-import { CodeServerStatus } from "./types";
+import { CodeServerStatus, SessionError, hasResolvedSession } from "./types";
 import { codeServerApi, DEFAULT_MOCK_STATUS } from "./api/codeServerClient";
 import { CodeServerIframe } from "./components/CodeServerIframe";
 import { InstallPrompt } from "./components/InstallPrompt";
+import { SessionUnavailable } from "./components/SessionUnavailable";
+
+/** One-line detail for a failed or partial status refresh. */
+const describeFailure = (
+  detail?: { error?: string; code?: string } | string | null
+): string => {
+  if (typeof detail === "string") {
+    return detail;
+  }
+  const parts = [detail?.error, detail?.code].filter(Boolean) as string[];
+  return parts.length ? parts.join(" — ") : "The backend did not return a session user.";
+};
 
 export const App: React.FC = () => {
   useCockpitTheme();
 
   const [status, setStatus] = useState<CodeServerStatus>(DEFAULT_MOCK_STATUS);
+  const [sessionError, setSessionError] = useState<SessionError | null>(null);
+  const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
+  // Did this mount ever get a session we could actually render (uid + token)?
+  // Only then may a later failure be treated as transient.
+  const everResolved = useRef<boolean>(false);
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [initialLoaded, setInitialLoaded] = useState<boolean>(false);
 
@@ -42,17 +59,48 @@ export const App: React.FC = () => {
     if (!isSilent) setIsLoading(true);
     try {
       let data = await codeServerApi.getStatus();
-      if (autoStart && data.binary.installed && !data.service.active) {
+      if (autoStart && data?.binary?.installed && !data?.service?.active) {
         await codeServerApi.serviceAction("start");
         data = await codeServerApi.getStatus();
       }
-      if (data.token) {
-        const uid = data.uid ?? 1000;
-        document.cookie = `cs_token=${encodeURIComponent(data.token)}; path=/code-server/${uid}/; SameSite=Lax; Secure; Max-Age=604800`;
+      if (!hasResolvedSession(data)) {
+        // No fallback uid, ever: guessing one (previously `data.uid ?? 1000`)
+        // embedded ANOTHER USER's code-server, whose socket runs with
+        // `auth: none`. A response without a session user never yields a cookie
+        // or an iframe.
+        //
+        // loadStatus() also runs on focus/visibilitychange, so a failure after a
+        // verified session must NOT tear down the editor the user is typing in
+        // (that would lose unsaved state). Keep the mounted workbench and warn;
+        // the fail-closed panel is reserved for the never-resolved case, which
+        // is the cross-user protection.
+        if (everResolved.current) {
+          setRefreshWarning(describeFailure(data));
+          return;
+        }
+        setSessionError({ error: data?.error, code: data?.code });
+        return;
       }
+
+      // Normal path — the helper named the session user, so cookie and URL keep
+      // exactly the shape main uses (including Max-Age=604800).
+      everResolved.current = true;
+      document.cookie = `cs_token=${encodeURIComponent(data.token)}; path=/code-server/${data.uid}/; SameSite=Lax; Secure; Max-Age=604800`;
+      setSessionError(null);
+      setRefreshWarning(null);
       setStatus(data);
     } catch (err: any) {
-      addAlert("danger", "Failed to load VS Code Server status", err.message || String(err));
+      // Same rule for a thrown status call. Tearing the iframe down here would
+      // kill a live workbench on a transient helper/network error, so a session
+      // that was already verified stays mounted and only a warning appears.
+      // Without any verified session there is no safe uid -> fail closed.
+      const message = err?.message || String(err);
+      if (everResolved.current) {
+        setRefreshWarning(describeFailure(message));
+      } else {
+        setSessionError({ error: message });
+        addAlert("danger", "Failed to load VS Code Server status", message);
+      }
     } finally {
       setIsLoading(false);
       setInitialLoaded(true);
@@ -114,7 +162,7 @@ export const App: React.FC = () => {
     }
   };
 
-  if (!initialLoaded && isLoading) {
+  if (!initialLoaded) {
     return (
       <Page>
         <div style={{ display: "flex", justifyContent: "center", alignItems: "center", minHeight: "80vh" }}>
@@ -143,7 +191,30 @@ export const App: React.FC = () => {
         ))}
       </AlertGroup>
 
-      {status.binary.installed ? (
+      {!sessionError && refreshWarning ? (
+        // Transient refresh failure after a verified session: the workbench stays
+        // mounted (src untouched) and this dismissible warning explains it.
+        <Alert
+          variant="warning"
+          isInline
+          title="Could not refresh the VS Code Server session — the running workbench was kept"
+          actionClose={<AlertActionCloseButton onClose={() => setRefreshWarning(null)} />}
+          style={{ marginBottom: "1rem" }}
+        >
+          {refreshWarning}
+        </Alert>
+      ) : null}
+
+      {sessionError ? (
+        // No session user -> no workbench. Rendering CodeServerIframe here is
+        // exactly the bug: it would fall back to a guessed uid.
+        <SessionUnavailable
+          error={sessionError.error}
+          code={sessionError.code}
+          isLoading={isLoading}
+          onRetry={() => loadStatus(false, true)}
+        />
+      ) : status.binary.installed ? (
         <CodeServerIframe
           status={status}
           isLoading={isLoading}
