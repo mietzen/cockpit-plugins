@@ -1,0 +1,4 @@
+Topic: code-server-frontend-session
+Decision: getCodeServerUrl() returns null without a resolved uid+token and no longer defaults to 1000; App.tsx refuses to render the iframe or write cs_token when the response has no uid/token, carries status:"error", or the status call throws
+Rationale: guessing uid 1000 embedded another user's code-server (socket auth:none) and leaked their files/shell; backend #163 now fails closed with user-unresolved, so the UI must never reintroduce the guess
+Context: issue #164 (sibling #159/#163)
