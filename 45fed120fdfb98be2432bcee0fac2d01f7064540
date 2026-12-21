@@ -1,0 +1,4 @@
+Topic: zfs-storage E2E
+Decision: test 2 declares test.setTimeout(180000) (same pattern as test 22) so its 60s wizard-close poll and 60s zpool ONLINE poll cannot be truncated by the global 60s per-test timeout; polls keep their realistic bounds and playwright.config.ts is untouched.
+Rationale: PR #157 review finding - with the global 60s budget Playwright kills the test on a loaded runner ('Test timeout of 60000ms exceeded') before any of the new diagnostics (selected device, command preview, inline zpool stderr, last zpool output) can be reported. 180s covers the two 60s polls plus slack for the UI waits; an earlier bound that expires aborts with its own message instead of accumulating.
+Context: issue #156, PR #157
