@@ -91,6 +91,9 @@ jobs:
       # chore/update-caddy-v<digits-and-dots> can ever be deleted, never main.
       - name: Prune Superseded Update Branches
         if: steps.upstream.outputs.has_update == 'true'
+        # Housekeeping must never block the sync: a failed prune must not skip the
+        # version bump + PR step below.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           NEW_VERSION: ${{ steps.upstream.outputs.latest_version }}
@@ -127,6 +130,7 @@ jobs:
                    --jq '.[].ref' 2>/dev/null || true)
 
           pruned=0
+          failed=0
           while IFS= read -r ref; do
             if [ -z "$ref" ]; then continue; fi
             branch="${ref#refs/heads/}"
@@ -153,11 +157,17 @@ jobs:
             fi
 
             echo "==> Pruning superseded branch ${branch} (v${version} < v${NEW_VERSION})"
-            gh api -X DELETE "repos/${OWNER_REPO}/git/refs/heads/${branch}" >/dev/null
-            pruned=$((pruned + 1))
+            # A single failed DELETE (e.g. 404 from an overlapping run) must not
+            # abort the prune: warn, keep going, and let the sync proceed.
+            if gh api -X DELETE "repos/${OWNER_REPO}/git/refs/heads/${branch}" >/dev/null; then
+              pruned=$((pruned + 1))
+            else
+              echo "::warning title=Branch prune failed::Could not delete ${branch}; continuing with the remaining branches"
+              failed=$((failed + 1))
+            fi
           done <<< "$refs"
 
-          echo "==> Pruned ${pruned} superseded branch(es)"
+          echo "==> Pruned ${pruned} superseded branch(es), ${failed} deletion failure(s)"
 
       - name: Update Upstream Version and Open PR
         if: steps.upstream.outputs.has_update == 'true'
