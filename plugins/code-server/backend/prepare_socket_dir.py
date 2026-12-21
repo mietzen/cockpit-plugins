@@ -40,8 +40,10 @@ EXIT_USAGE = 2
 # fallback below is what runs in production.
 try:
     from .config_manager import UserResolutionError, get_user_uid
+    from .runtime_dir import UnsafePathError, ensure_dir
 except ImportError:
     from config_manager import UserResolutionError, get_user_uid
+    from runtime_dir import UnsafePathError, ensure_dir
 
 USAGE = "usage: prepare_socket_dir.py <user>\n"
 
@@ -63,10 +65,13 @@ def resolve_target(instance: str) -> pwd.struct_passwd:
     except KeyError:
         raise PrepareError(f"no local account named {name!r}") from None
 
-    # Cross-check with the plugin's single user normaliser. get_user_uid() raises
-    # (UserResolutionError) instead of defaulting to uid 1000, and a disagreement
-    # with passwd means the two code paths would prepare different directories -
-    # so fail closed instead of guessing one of them.
+    # Cross-check with the plugin's single user normaliser. For an ordinary name
+    # resolve_username() returns the argument verbatim, so this agrees with
+    # passwd by construction; the check only has teeth for the "root" instance,
+    # where resolve_username() ignores the argument and falls back to
+    # PAM_USER/SUDO_USER/COCKPIT_USER/LOGNAME. A disagreement means the two code
+    # paths would prepare different directories, so fail closed instead of
+    # guessing - and get_user_uid() raises rather than defaulting to uid 1000.
     try:
         uid = get_user_uid(name)
     except UserResolutionError as exc:
@@ -79,29 +84,19 @@ def resolve_target(instance: str) -> pwd.struct_passwd:
     return pw
 
 
-def ensure_dir(path: str, mode: int, uid: int, gid: int) -> None:
-    """Create *path* if needed and always (re)assert its mode and ownership."""
-    try:
-        os.makedirs(path, mode=mode, exist_ok=True)
-    except OSError as exc:
-        raise PrepareError(f"cannot create {path}: {exc.strerror or exc}") from None
-
-    # /run is a tmpfs, so this runs on every boot; re-asserting mode/ownership
-    # unconditionally keeps the second run idempotent and repairs a directory
-    # that an older version or a manual mkdir left with the wrong owner/mode.
-    try:
-        os.chmod(path, mode)
-        os.chown(path, uid, gid)
-    except OSError as exc:
-        raise PrepareError(f"cannot set owner/mode on {path}: {exc.strerror or exc}") from None
-
-
 def prepare(instance: str) -> str:
     """Prepare the runtime directories for *instance*; return the user dir."""
     pw = resolve_target(instance)
-    ensure_dir(RUN_DIR, RUN_DIR_MODE, 0, 0)
-    user_dir = os.path.join(RUN_DIR, str(pw.pw_uid))
-    ensure_dir(user_dir, USER_DIR_MODE, pw.pw_uid, pw.pw_gid)
+    # ensure_dir() never follows a symlink (CWE-59): /run is a tmpfs, so the
+    # directory is missing on every boot, and the window before this runs is
+    # exactly when a local user could plant "/run/code-server/<uid> -> /etc".
+    # A planted link therefore aborts the start instead of chowning /etc.
+    try:
+        ensure_dir(RUN_DIR, RUN_DIR_MODE, 0, 0)
+        user_dir = os.path.join(RUN_DIR, str(pw.pw_uid))
+        ensure_dir(user_dir, USER_DIR_MODE, pw.pw_uid, pw.pw_gid)
+    except UnsafePathError as exc:
+        raise PrepareError(str(exc)) from None
     return user_dir
 
 

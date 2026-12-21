@@ -36,6 +36,7 @@ TIER_CONFIG = {
             "code_server_helper.py",
             "config_manager.py",
             "prepare_socket_dir.py",
+            "runtime_dir.py",
             "service_manager.py",
             "files.py",
         ],

@@ -26,6 +26,7 @@ DROPIN_PATH = PLUGIN_DIR / DROPIN_REL
 HELPER_PATH = PLUGIN_DIR / "backend" / "prepare_socket_dir.py"
 
 EXEC_PRE = "ExecStartPre=+/usr/libexec/cockpit-code-server/prepare_socket_dir.py %i"
+RESTART_SEC = "10s"
 DROPIN_INSTALL_DIR = "/etc/systemd/system/code-server@.service.d"
 LIBEXEC_DIR = "/usr/libexec/cockpit-code-server"
 
@@ -59,12 +60,47 @@ def test_dropin_is_parseable_and_keeps_systemd_defaults():
     parser = configparser.ConfigParser(interpolation=None, strict=False, allow_no_value=True)
     parser.read(DROPIN_PATH, encoding="utf-8")
 
-    # Only the two overrides we need: everything else stays at systemd defaults.
+    # Only the three overrides we need: everything else stays at systemd defaults.
     assert parser.get("Service", "ExecStartPre").startswith("+/usr/libexec/cockpit-code-server/")
     service_settings = [key for key, _ in parser.items("Service")]
-    assert service_settings == ["execstartpre"]
+    assert sorted(service_settings) == ["execstartpre", "restartsec"]
     unit_settings = [key for key, _ in parser.items("Unit")]
     assert unit_settings == ["startlimitintervalsec"]
+
+
+def test_dropin_bounds_the_restart_loop():
+    """Restart=always + StartLimitIntervalSec=0 would otherwise spin at 100 ms.
+
+    The upstream template sets Restart=always without RestartSec, so removing the
+    implicit start limit makes any persistent failure (crash loop, or a failing
+    ExecStartPre such as a deleted user) restart ~10x/second forever unless the
+    drop-in also raises RestartSec.
+    """
+    parser = configparser.ConfigParser(interpolation=None, strict=False, allow_no_value=True)
+    parser.read(DROPIN_PATH, encoding="utf-8")
+
+    assert parser.get("Service", "RestartSec") == RESTART_SEC
+    assert parser.get("Unit", "StartLimitIntervalSec") == "0"
+
+
+def test_no_packaging_file_makes_the_runtime_parent_world_writable():
+    """1777 was the precondition for the CWE-59 attack on the root helper."""
+    tmpfiles = (PLUGIN_DIR / "packaging" / "tmpfiles" / "cockpit-code-server.conf").read_text(
+        encoding="utf-8"
+    )
+    postinst = (REPO_ROOT / "tools" / "templates" / "postinst.sh").read_text(encoding="utf-8")
+
+    def live_lines(content):
+        return [
+            line
+            for line in content.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+
+    assert live_lines(tmpfiles) == ["d /run/code-server 0755 root root -"]
+    for line in live_lines(postinst):
+        assert "1777" not in line, f"postinst makes /run/code-server world-writable: {line}"
+    assert "chmod 0755 /run/code-server" in postinst
 
 
 def test_helper_is_executable_in_the_source_tree():

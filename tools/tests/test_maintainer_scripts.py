@@ -118,10 +118,15 @@ def test_cert_symlink_safety(tmp_path: Path):
 
 
 def test_tmpfiles_perms():
+    """A world-writable runtime parent let any user plant <uid> -> /etc (CWE-59)."""
     conf_path = REPO_ROOT / "plugins" / "code-server" / "packaging" / "tmpfiles" / "cockpit-code-server.conf"
-    content = conf_path.read_text(encoding="utf-8")
-    assert "1777" in content
-    assert "0755" not in content
+    directives = [
+        line
+        for line in conf_path.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    assert directives == ["d /run/code-server 0755 root root -"]
+    assert "1777" not in "\n".join(directives)
 
 
 SOCKET_CONF_PATH = (

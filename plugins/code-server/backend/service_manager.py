@@ -83,6 +83,11 @@ def get_binary_info() -> Dict[str, Any]:
         "path": binary_path,
     }
 try:
+    from .runtime_dir import UnsafePathError, ensure_dir as ensure_runtime_dir, is_real_dir
+except ImportError:
+    from runtime_dir import UnsafePathError, ensure_dir as ensure_runtime_dir, is_real_dir
+
+try:
     from .config_manager import (
         resolve_username,
         get_default_socket_path_for_user,
@@ -118,13 +123,24 @@ def get_or_create_user_token(username: Optional[str] = None) -> str:
     tokens_dir = os.path.join(user_run_dir, "tokens")
     token_file = os.path.join(user_run_dir, "token")
 
-    # Ensure tokens directory exists with restricted user access
-    try:
-        os.makedirs(tokens_dir, mode=TOKEN_DIR_MODE, exist_ok=True)
-        os.chmod(tokens_dir, TOKEN_DIR_MODE)
-        os.chown(tokens_dir, uid, gid)
-    except Exception:
-        pass
+    # Ensure the runtime directories exist with restricted user access. Both
+    # live under names an unprivileged user can influence, so they are created
+    # through the symlink-proof helper (CWE-59): a planted link is left alone
+    # instead of being chmod/chown'ed, and the token files below are skipped
+    # rather than written through it.
+    for runtime_path, runtime_mode, runtime_uid, runtime_gid in (
+        (RUN_CODE_SERVER_BASE_DIR, 0o755, 0, 0),
+        (user_run_dir, TOKEN_DIR_MODE, uid, gid),
+        (tokens_dir, TOKEN_DIR_MODE, uid, gid),
+    ):
+        try:
+            ensure_runtime_dir(runtime_path, runtime_mode, runtime_uid, runtime_gid)
+        except (UnsafePathError, OSError):
+            # One failing path must not stop the next: they are independent.
+            pass
+
+    run_dir_ok = is_real_dir(user_run_dir)
+    tokens_dir_ok = is_real_dir(tokens_dir)
 
     # Read existing token if present and non-empty
     token = None
@@ -140,7 +156,7 @@ def get_or_create_user_token(username: Optional[str] = None) -> str:
     if token:
         # Ensure validation file exists in tokens directory
         token_entry = os.path.join(tokens_dir, token)
-        if not os.path.exists(token_entry):
+        if tokens_dir_ok and not os.path.exists(token_entry):
             try:
                 with open(token_entry, "w", encoding="utf-8") as f:
                     f.write(token)
@@ -155,6 +171,8 @@ def get_or_create_user_token(username: Optional[str] = None) -> str:
     token = secrets.token_urlsafe(TOKEN_BYTES)
 
     try:
+        if not run_dir_ok:
+            raise UnsafePathError(f"refusing {token_file}: unsafe runtime directory")
         with open(token_file, "w", encoding="utf-8") as f:
             f.write(token)
         os.chmod(token_file, TOKEN_FILE_MODE)
@@ -164,6 +182,8 @@ def get_or_create_user_token(username: Optional[str] = None) -> str:
 
     # Clean old tokens from directory before writing active token
     try:
+        if not tokens_dir_ok:
+            raise UnsafePathError(f"refusing {tokens_dir}: unsafe token directory")
         for entry in os.listdir(tokens_dir):
             epath = os.path.join(tokens_dir, entry)
             if os.path.isfile(epath) or os.path.islink(epath):
@@ -173,6 +193,8 @@ def get_or_create_user_token(username: Optional[str] = None) -> str:
 
     token_entry = os.path.join(tokens_dir, token)
     try:
+        if not tokens_dir_ok:
+            raise UnsafePathError(f"refusing {token_entry}: unsafe token directory")
         with open(token_entry, "w", encoding="utf-8") as f:
             f.write(token)
         os.chmod(token_entry, TOKEN_FILE_MODE)
@@ -521,6 +543,10 @@ def ensure_user_dir_permissions(username: Optional[str] = None) -> None:
                 for root, dirs, files in os.walk(target):
                     for d in dirs:
                         dpath = os.path.join(root, d)
+                        if os.path.islink(dpath):
+                            # Never chmod/chown through a link the user planted
+                            # inside their own tree (CWE-59).
+                            continue
                         try:
                             os.chown(dpath, uid, gid)
                             os.chmod(dpath, 0o755)
@@ -528,31 +554,31 @@ def ensure_user_dir_permissions(username: Optional[str] = None) -> None:
                             pass
                     for f in files:
                         fpath = os.path.join(root, f)
+                        if os.path.islink(fpath):
+                            continue
                         try:
                             os.chown(fpath, uid, gid)
                             os.chmod(fpath, 0o600)
                         except Exception:
                             pass
-                try:
-                    os.chown(target, uid, gid)
-                    os.chmod(target, 0o755)
-                except Exception:
-                    pass
+                if not os.path.islink(target):
+                    try:
+                        os.chown(target, uid, gid)
+                        os.chmod(target, 0o755)
+                    except Exception:
+                        pass
 
-        # Ensure /run/code-server exists with 0755 root permissions
-        try:
-            os.makedirs("/run/code-server", mode=0o755, exist_ok=True)
-            os.chmod("/run/code-server", 0o755)
-        except Exception:
-            pass
-
-        user_run_dir = f"/run/code-server/{pw.pw_uid}"
-        try:
-            os.makedirs(user_run_dir, mode=0o700, exist_ok=True)
-            os.chown(user_run_dir, uid, gid)
-            os.chmod(user_run_dir, 0o700)
-        except Exception:
-            pass
+        # Ensure the runtime dirs exist with the right owner/mode. This runs as
+        # root and <uid> is attacker-chosen, so use the symlink-proof helper:
+        # a planted <uid> -> /etc must never be chmod/chown'ed (CWE-59).
+        for run_path, run_mode, run_uid, run_gid in (
+            (RUN_CODE_SERVER_BASE_DIR, 0o755, 0, 0),
+            (os.path.join(RUN_CODE_SERVER_BASE_DIR, str(pw.pw_uid)), 0o700, uid, gid),
+        ):
+            try:
+                ensure_runtime_dir(run_path, run_mode, run_uid, run_gid)
+            except (UnsafePathError, OSError):
+                pass
 
         cfg_dir = os.path.join(user_home, ".config", "code-server")
         os.makedirs(cfg_dir, exist_ok=True)
