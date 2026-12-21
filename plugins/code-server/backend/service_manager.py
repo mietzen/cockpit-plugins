@@ -15,6 +15,9 @@ TOKEN_DIR_MODE = 0o700
 TOKEN_FILE_MODE = 0o600
 TOKEN_BYTES = 32
 LOGINCTL_TIMEOUT_SEC = 5
+# reset-failed is a local, instantaneous unit-state reset; a short timeout keeps
+# a hung D-Bus from delaying the start/restart that follows it.
+RESET_FAILED_TIMEOUT_SEC = 10
 SERVICE_COCKPIT = "cockpit"
 SESSION_ACTIVE_STATES = ("active", "online")
 REASON_ACTIVE_SESSIONS = "active_sessions_exist"
@@ -611,6 +614,26 @@ def ensure_user_dir_permissions(username: Optional[str] = None) -> None:
         pass
 
 
+def reset_failed_unit(unit_name: str) -> None:
+    """Best-effort ``systemctl reset-failed``: never raise, never block a start.
+
+    A unit that hit systemd's start rate limit ("Start request repeated too
+    quickly") or is stuck in "failed" rejects every later start until its
+    failure counter is reset, which is exactly the state our own boot-order bug
+    left behind. Failures here (unknown unit, no systemd, timeout) carry no
+    information the caller can act on, so they are swallowed.
+    """
+    try:
+        subprocess.run(
+            ["systemctl", "reset-failed", unit_name],
+            capture_output=True,
+            text=True,
+            timeout=RESET_FAILED_TIMEOUT_SEC,
+        )
+    except Exception:
+        pass
+
+
 def manage_service(action: str, username: Optional[str] = None) -> Dict[str, Any]:
     if action not in ALLOWED_ACTIONS:
         return {"success": False, "error": f"Invalid action: {action}. Allowed: {list(ALLOWED_ACTIONS)}"}
@@ -633,6 +656,16 @@ def manage_service(action: str, username: Optional[str] = None) -> Dict[str, Any
             pass
 
     unit_name = get_service_unit_name(username)
+
+    if action in ("start", "restart"):
+        # Clear any "start-limit-hit" state first. A burst of failed starts -
+        # the boot-time EACCES on a missing /run/code-server/<uid>, or any crash
+        # loop - leaves the unit refusing further starts ("Start request
+        # repeated too quickly") and a bare "systemctl start" then never
+        # recovers. reset-failed is a no-op on a healthy unit, so its exit
+        # status is deliberately ignored and never blocks the start attempt.
+        reset_failed_unit(unit_name)
+
     cmd = ["systemctl", action, unit_name]
 
     try:

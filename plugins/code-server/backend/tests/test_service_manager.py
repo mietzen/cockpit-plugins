@@ -914,3 +914,99 @@ def test_install_code_server_resolves_user_before_any_package_manager_work():
         mock_which.assert_not_called()
         mock_run.assert_not_called()
         mock_manage.assert_not_called()
+
+
+REBUILT_USER = "nils"
+RESET_FAILED = "reset-failed"
+
+
+def _recording_run(calls, reset_rc=0, start_rc=0, raise_on_reset=False):
+    """subprocess.run stand-in that records every systemctl invocation."""
+
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        proc = MagicMock()
+        proc.stdout = ""
+        proc.stderr = ""
+        if cmd[:2] == ["systemctl", RESET_FAILED]:
+            if raise_on_reset:
+                raise subprocess.SubprocessError("reset-failed exploded")
+            proc.returncode = reset_rc
+            proc.stderr = "unknown unit" if reset_rc else ""
+            return proc
+        proc.returncode = start_rc
+        proc.stderr = "Job for code-server@nils.service failed." if start_rc else ""
+        return proc
+
+    return fake_run
+
+
+def test_manage_service_resets_failed_before_start():
+    """A rate-limited unit ("Start request repeated too quickly") must be retryable."""
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls)):
+        res = manage_service("start", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls[0][:3] == ["systemctl", RESET_FAILED, f"code-server@{REBUILT_USER}.service"]
+    assert calls[1][:3] == ["systemctl", "start", f"code-server@{REBUILT_USER}.service"]
+    assert len(calls) == 2
+
+
+def test_manage_service_resets_failed_before_restart():
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls)):
+        res = manage_service("restart", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls[0][:2] == ["systemctl", RESET_FAILED]
+    assert calls[1][:3] == ["systemctl", "restart", f"code-server@{REBUILT_USER}.service"]
+
+
+@pytest.mark.parametrize("reset_rc,raise_on_reset", [(1, False), (0, True)])
+def test_manage_service_reset_failed_failure_does_not_abort_start(reset_rc, raise_on_reset):
+    """reset-failed is a best-effort no-op on healthy units: never block the start."""
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run",
+               side_effect=_recording_run(calls, reset_rc=reset_rc, raise_on_reset=raise_on_reset)):
+        res = manage_service("start", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls[1][:3] == ["systemctl", "start", f"code-server@{REBUILT_USER}.service"]
+
+
+def test_manage_service_still_reports_start_failure_after_reset_failed():
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("backend.service_manager.resolve_username", return_value=REBUILT_USER), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls, start_rc=1)):
+        res = manage_service("start", REBUILT_USER)
+
+    assert res["success"] is False
+    assert "code-server@nils.service failed" in res["error"]
+
+
+def test_manage_service_stop_does_not_reset_failed():
+    calls = []
+
+    with patch("backend.service_manager.ensure_user_dir_permissions"), \
+         patch("pwd.getpwnam", side_effect=KeyError(REBUILT_USER)), \
+         patch("subprocess.run", side_effect=_recording_run(calls)):
+        res = manage_service("stop", REBUILT_USER)
+
+    assert res["success"] is True
+    assert calls == [["systemctl", "stop", f"code-server@{REBUILT_USER}.service"]]

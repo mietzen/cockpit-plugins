@@ -342,6 +342,20 @@ Description: {description}
                     tmpf_conf = os.path.join(packaging_dir, "tmpfiles", "cockpit-code-server.conf")
                     if os.path.isfile(tmpf_conf):
                         add_file_to_tar(tmpf_conf, "usr/lib/tmpfiles.d/cockpit-code-server.conf")
+                    # Drop-in for the upstream template unit: fixes the boot-order
+                    # EACCES on /run/code-server/<uid> (prepare_socket_dir.py runs
+                    # as ExecStartPre from there).
+                    unit_dropin = os.path.join(
+                        packaging_dir,
+                        "systemd",
+                        "code-server@.service.d",
+                        "10-cockpit-code-server.conf",
+                    )
+                    if os.path.isfile(unit_dropin):
+                        add_file_to_tar(
+                            unit_dropin,
+                            "etc/systemd/system/code-server@.service.d/10-cockpit-code-server.conf",
+                        )
                     pam_conf = os.path.join(packaging_dir, "pam", "cockpit-code-server")
                     if os.path.isfile(pam_conf):
                         add_file_to_tar(pam_conf, "usr/share/pam-configs/cockpit-code-server")
