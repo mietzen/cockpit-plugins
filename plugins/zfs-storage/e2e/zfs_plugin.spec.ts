@@ -1,4 +1,4 @@
-import { test, expect, Page, Frame } from "@playwright/test";
+import { test, expect, Page, Frame, Locator } from "@playwright/test";
 import { execFileSync, execSync } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
@@ -28,6 +28,64 @@ function runHostCmd(cmd: string): string {
   } catch (err: any) {
     return (err.stdout || "") + " " + (err.stderr || "");
   }
+}
+
+/** Backing image directory used by tools/setup_e2e_env.sh for the ZFS test disks. */
+const E2E_TEST_DISK_DIR = "/tmp/zfs-test-disks";
+
+/**
+ * Resolve the loop devices that really back the CI test disk images.
+ *
+ * `tools/setup_e2e_env.sh` attaches /tmp/zfs-test-disks/disk{1..4}.img with
+ * `losetup -f`, i.e. the *first free* loop device. On runners where snapd attaches
+ * its squashfs snap images first, the test disks end up on loop2..loop5 and
+ * /dev/loop0 is a busy snap squashfs. The plugin's `disks-list` enumerates every
+ * block device (zfs_helper.py -> `lsblk -a`), so the wizard's step-2 table lists the
+ * snap loops too and `zpool create` fails with "Device or resource busy" when one of
+ * them is selected. Selecting by host-resolved backing image removes that race.
+ */
+function getTestDiskLoopNames(): string[] {
+  const raw = runHostCmd(`losetup -a 2>/dev/null || true`);
+  const names = new Set<string>();
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.includes(`${E2E_TEST_DISK_DIR}/disk`)) continue;
+    const match = line.match(/\/dev\/(loop\d+)\b/);
+    if (match) names.add(match[1]);
+  }
+  return [...names];
+}
+
+/**
+ * Step 2 of the create-pool wizard: check the row whose "Device Path" column points at
+ * one of the CI test disks resolved by {@link getTestDiskLoopNames}.
+ *
+ * @returns the device path the wizard itself reports for the selected disk.
+ */
+async function selectTestDisk(dialog: Locator): Promise<string> {
+  const testDiskLoops = getTestDiskLoopNames();
+  if (testDiskLoops.length === 0) {
+    throw new Error(
+      `No loop devices backed by ${E2E_TEST_DISK_DIR}/disk*.img found via 'losetup -a'. ` +
+        `Run tools/setup_e2e_env.sh before the suite; refusing to guess a disk for the pool.`
+    );
+  }
+
+  // Match the loop basename so it works for both /dev/loop2 and by-id style paths.
+  const diskNameRe = new RegExp(`(^|/)(${testDiskLoops.join("|")})(?!\\d)`);
+  const diskRow = dialog.locator("table tbody tr").filter({ hasText: diskNameRe }).first();
+  await expect(diskRow, {
+    message:
+      `No row in the create-pool wizard disk table matched a CI test disk ` +
+      `(${testDiskLoops.join(", ")}). The table's first row is typically the first ` +
+      `block device reported by lsblk, which may be a busy snapd squashfs loop.`,
+  }).toBeVisible({ timeout: 15000 });
+
+  const diskCheckbox = diskRow.locator("input[type='checkbox']").first();
+  await expect(diskCheckbox).toBeEnabled({ timeout: 10000 });
+  await diskCheckbox.setChecked(true);
+  await expect(diskCheckbox).toBeChecked({ timeout: 5000 });
+
+  return (await diskRow.locator("td").nth(1).innerText()).replace(/\s+/g, " ").trim();
 }
 
 test.describe.serial("Cockpit ZFS Storage Plugin E2E Test Suite", () => {
@@ -152,6 +210,8 @@ test.describe.serial("Cockpit ZFS Storage Plugin E2E Test Suite", () => {
   });
 
   test("2. Create ZFS Pool via Web UI Wizard and verify on filesystem", async () => {
+    // Bounded polls for wizard completion + zpool create need more than the 60s default.
+    test.setTimeout(180000);
     const frame = await getFrame();
 
     // Navigate to Pools tab
@@ -172,10 +232,9 @@ test.describe.serial("Cockpit ZFS Storage Plugin E2E Test Suite", () => {
     }
     await frame.locator("button#wizard-create-pool-btn, [role='dialog'] .pf-v5-c-wizard__footer button.pf-m-primary").first().click();
 
-    // Step 2: VDEV Configuration (Select available disks)
-    const diskCheckbox = frame.locator("table tbody input[type=\"checkbox\"]").first();
-    await diskCheckbox.waitFor({ state: "visible", timeout: 15000 });
-    await diskCheckbox.setChecked(true);
+    // Step 2: VDEV Configuration (select a disk that is really a CI test disk)
+    const dialog = frame.getByRole("dialog", { name: "Create ZFS Storage Pool Modal" });
+    const selectedDisk = await selectTestDisk(dialog);
     await frame.locator("button#wizard-create-pool-btn, [role='dialog'] .pf-v5-c-wizard__footer button.pf-m-primary").first().click();
 
     // Step 3: Properties (leave defaults or toggle options)
@@ -195,13 +254,95 @@ test.describe.serial("Cockpit ZFS Storage Plugin E2E Test Suite", () => {
     await frame.locator("button#wizard-create-pool-btn, [role='dialog'] .pf-v5-c-wizard__footer button.pf-m-primary").first().click();
 
     // Step 5: Review & Create
-    await frame.locator("text=Step 5: Review Configuration").waitFor({ state: "visible", timeout: 10000 });
-    const createBtn = frame.locator("button#wizard-create-pool-btn, [role='dialog'] .pf-v5-c-wizard__footer button.pf-m-primary").first();
-    await createBtn.waitFor({ state: "visible", timeout: 10000 });
+    const step5Heading = frame.getByRole("heading", { name: /Step 5: Review Configuration/ });
+    await expect(step5Heading).toBeVisible({ timeout: 10000 });
+
+    const createBtn = frame
+      .locator("button#wizard-create-pool-btn, [role='dialog'] .pf-v5-c-wizard__footer button.pf-m-primary")
+      .first();
+    await expect(createBtn).toBeVisible({ timeout: 10000 });
+    await expect(createBtn).toBeEnabled({ timeout: 10000 });
+    // The wizard footer reuses #wizard-create-pool-btn for every step and renders the label
+    // `isLastStep ? "Create" : "Next"` (CreatePoolWizard.tsx). Waiting for the "Create" label
+    // proves the footer (and therefore handleNextClick's isLastStep branch -> handleFinish)
+    // is rendered for step 5, so the click below cannot fall into a stale onNext().
+    await expect(createBtn).toHaveText("Create", { timeout: 10000 });
+
+    const commandPreview = (
+      await dialog.locator("span:has-text('zpool create')").first().innerText().catch(() => "<unreadable>")
+    )
+      .replace(/\s+/g, " ")
+      .trim();
+
+    const readWizardError = async (): Promise<string> => {
+      const alertBox = dialog.locator(".pf-v5-c-alert, .pf-v6-c-alert").first();
+      if (!(await alertBox.isVisible().catch(() => false))) return "";
+      return (await alertBox.innerText().catch(() => "")).replace(/\s+/g, " ").trim();
+    };
+
     await createBtn.click();
 
-    // Verify on Host Filesystem using zpool CLI
-    await expect.poll(() => runHostCmd(`sudo zpool list -H -o name,health ${TEST_POOL}`), { timeout: 10000 }).toContain("ONLINE");
+    // The click itself is not evidence that a pool was created: CreatePoolWizard.handleFinish()
+    // awaits App.onCreatePool(), which closes the wizard only after `pool-create` returned success
+    // and the pool list was reloaded (App.tsx -> runAction -> loadData -> setActiveModal(null)).
+    // On failure the wizard stays open on step 5 and renders the zpool stderr in an inline danger
+    // Alert - a terminal state, so surface it immediately instead of waiting for a pool that will
+    // never appear.
+    await expect
+      .poll(
+        async () => {
+          const wizardError = await readWizardError();
+          if (wizardError) {
+            throw new Error(
+              [
+                `Create pool failed inside the plugin: ${wizardError}`,
+                `selected device: ${selectedDisk}`,
+                `command preview: ${commandPreview}`,
+              ].join("\n")
+            );
+          }
+          return (await step5Heading.isVisible().catch(() => false)) ? "wizard still open" : "wizard closed";
+        },
+        {
+          timeout: 60000,
+          intervals: [250, 500, 1000, 2000],
+          message:
+            `Create-pool wizard did not close after clicking "Create" ` +
+            `(selected device: ${selectedDisk}; command: ${commandPreview})`,
+        }
+      )
+      .toBe("wizard closed");
+
+    // Verify on Host Filesystem using zpool CLI.
+    // `zpool create` over loop devices plus the plugin's list reload can exceed 10s on a
+    // loaded runner, so use a realistic bound - but always a bounded poll.
+    let lastZpoolOutput = "<not run yet>";
+    try {
+      await expect
+        .poll(
+          () => {
+            lastZpoolOutput = runHostCmd(`sudo zpool list -H -o name,health ${TEST_POOL}`);
+            return lastZpoolOutput;
+          },
+          { timeout: 60000, intervals: [500, 1000, 2000], message: `zpool ${TEST_POOL} did not report ONLINE` }
+        )
+        .toContain("ONLINE");
+    } catch (err: any) {
+      const wizardStillOpen = await step5Heading.isVisible().catch(() => false);
+      const wizardError = await readWizardError();
+      throw new Error(
+        [
+          `zpool ${TEST_POOL} did not report ONLINE within 60s.`,
+          `selected device: ${selectedDisk}`,
+          `command preview: ${commandPreview}`,
+          `last "zpool list" output: ${JSON.stringify(lastZpoolOutput)}`,
+          `create-pool wizard dialog still open: ${wizardStillOpen}`,
+          `wizard inline error: ${wizardError || "none"}`,
+          `original error: ${err.message}`,
+        ].join("\n"),
+        { cause: err }
+      );
+    }
 
     // Verify in Web UI
     await expect(frame.locator(`button:visible:has-text("${TEST_POOL}"), a:visible:has-text("${TEST_POOL}")`).first()).toBeVisible({ timeout: 10000 });
