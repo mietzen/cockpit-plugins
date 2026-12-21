@@ -5,18 +5,68 @@ on:
     - cron: "0 0 * * 1" # Weekly every Monday
   workflow_dispatch:
 
+# The default GITHUB_TOKEN only reads here (upstream release lookup). Every write
+# (branch push + pull request) goes through the GitHub App token minted below, so
+# least privilege is enough.
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 jobs:
   check-upstream:
     name: Check Latest coder/code-server Release
     runs-on: ubuntu-latest
     steps:
+      # GITHUB_TOKEN is NOT sufficient for this job: a pull request opened with it
+      # gets its pull_request workflow runs parked in the "action_required" state
+      # (a maintainer has to click "Approve and run"), and the default token cannot
+      # trigger downstream workflows at all. An App token behaves like a real user.
+      - name: Mint GitHub App Token
+        id: token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+
+      - name: Verify GitHub App Credentials
+        if: always()
+        env:
+          APP_ID: ${{ secrets.APP_ID }}
+          APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}
+          APP_TOKEN: ${{ steps.token.outputs.token }}
+        run: |
+          set -uo pipefail
+          missing=""
+          if [ -z "${APP_ID:-}" ]; then missing="${missing} APP_ID"; fi
+          if [ -z "${APP_PRIVATE_KEY:-}" ]; then missing="${missing} APP_PRIVATE_KEY"; fi
+          if [ -z "${APP_TOKEN:-}" ]; then missing="${missing} app-token-output"; fi
+          if [ -n "${missing}" ]; then
+            echo "::error title=GitHub App credentials missing::Cannot open the sync PR unattended; missing:${missing}"
+            cat <<'EOF'
+          Cannot open the upstream sync PR without a GitHub App token.
+
+          Why GITHUB_TOKEN is not enough: pull requests opened with the default token
+          have their pull_request workflows held in "action_required" until a
+          maintainer approves them, and GITHUB_TOKEN cannot trigger downstream
+          workflows at all.
+
+          One-time fix (repo admin):
+            1. Use the org GitHub App installed on this repository with permissions
+               Contents: Read and write, Pull requests: Read and write, Metadata: Read.
+            2. Settings -> Secrets and variables -> Actions -> New repository secret
+                 APP_ID          = the App ID shown on the App settings page
+                 APP_PRIVATE_KEY = the complete contents of the App private key (.pem)
+            3. Re-run this workflow.
+          EOF
+            exit 1
+          fi
+          echo "==> GitHub App token available"
+
       - name: Checkout Repository
         uses: actions/checkout@v7
+        with:
+          token: ${{ steps.token.outputs.token }}
+          # Keep the token in .git/config so the `git push` below authenticates.
+          persist-credentials: true
 
       - name: Fetch Latest Upstream Version
         id: upstream
@@ -25,13 +75,13 @@ jobs:
         run: |
           LATEST_TAG=$(gh api repos/coder/code-server/releases/latest --jq .tag_name | sed -E 's/^v//')
           CURRENT_VERSION=$(jq -r '.packages[] | select(.name=="code-server") | .version' plugins/code-server/upstream.json)
-          echo "latest_version=$LATEST_TAG" >> $GITHUB_OUTPUT
-          echo "current_version=$CURRENT_VERSION" >> $GITHUB_OUTPUT
+          echo "latest_version=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          echo "current_version=$CURRENT_VERSION" >> "$GITHUB_OUTPUT"
           echo "==> Latest upstream release: $LATEST_TAG (Current: $CURRENT_VERSION)"
           if [ -n "$LATEST_TAG" ] && [ "$LATEST_TAG" != "$CURRENT_VERSION" ]; then
-            echo "has_update=true" >> $GITHUB_OUTPUT
+            echo "has_update=true" >> "$GITHUB_OUTPUT"
           else
-            echo "has_update=false" >> $GITHUB_OUTPUT
+            echo "has_update=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Update Upstream Version and Open PR
