@@ -1,0 +1,4 @@
+Topic: code-server-caddy-cookie
+Decision: Emit cs_token through a named request matcher (@valid_query_token file matcher on {http.request.uri.query.token}) instead of the broken 'header ?token=*' response-header requirement; add Max-Age=604800.
+Rationale: '?field' in the header directive is a response-header *requirement* (response.require), so the Set-Cookie op never ran; a request matcher emits the cookie and the file-based guard also prevents empty/junk ?token= from clobbering a valid cookie (query token=* would have matched an empty value).
+Context: Issue #161, runtime-verified on Debian 13 sandbox with caddy v2.11.7
