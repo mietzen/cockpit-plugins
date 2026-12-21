@@ -381,15 +381,17 @@ test.describe.serial("Cockpit File Sharing Plugin Comprehensive E2E Suite", () =
     const clickUserMenuItem = async (row: Locator, itemName: RegExp): Promise<void> => {
       const toggle = row.locator("button[aria-label='User actions']").first();
       await expect(toggle).toBeVisible({ timeout: 5000 });
-      await toggle.click();
+      await toggle.click({ timeout: 5000 });
 
       const item = frame.getByRole("menuitem", { name: itemName }).first();
       await expect(item).toBeAttached({ timeout: 5000 });
       await item.waitFor({ state: "visible", timeout: 5000 });
 
-      // Single settle wait, tied to the menu-*open* action above (not to the click): the popper
-      // fades/scales in for ~250ms and the rect Playwright samples for its stability check still
-      // moves during that window.
+      // Single settle wait, tied to the menu-*open* action above (not to the click). No animation is
+      // involved: PatternFly's Popper defaults animationDuration/entryDelay/exitDelay to 0 and
+      // Dropdown does not override them. The item still moves for a few frames because Popper.js
+      // applies the measured position asynchronously after mount, and Playwright's stability check
+      // samples the rect during that window.
       await page.waitForTimeout(250);
 
       try {
@@ -1059,6 +1061,10 @@ test.describe.serial("Cockpit File Sharing Plugin Comprehensive E2E Suite", () =
         }
       }
 
+      // Contract note (see test 11): test 11 really removes the "runner" entry from the Samba passdb,
+      // so this delete now consumes the first remaining row ("test-user") instead of a leftover. The
+      // change is passdb-only (smbpasswd -x): the Unix account and the Cockpit login are unaffected,
+      // and nothing after this block may hard-assert on the deleted Samba user.
       await userKebab.click({ timeout: 1000 }).catch(() => {});
       await page.waitForTimeout(200);
       const deleteUserItem = frame.locator("button[role='menuitem']:has-text('Delete Samba user'), button.pf-v6-c-menu__item:has-text('Delete Samba user'), button.pf-v5-c-menu__item:has-text('Delete Samba user')").first();
