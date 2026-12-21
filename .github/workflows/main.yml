@@ -262,7 +262,10 @@ jobs:
           retention-days: 7
 
       - name: Upload E2E Test Failure Artifacts
-        if: failure()
+        # always(): with retries in CI a test can fail on attempt 1 and pass on attempt 2,
+        # which leaves the leg green - failure() would then skip the flaky attempt's artifacts.
+        # An empty test-results/ is a harmless no-op for upload-artifact.
+        if: always()
         uses: actions/upload-artifact@v7
         with:
           name: playwright-failure-${{ matrix.plugin }}

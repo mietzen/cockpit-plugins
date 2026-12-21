@@ -10,8 +10,9 @@ export default defineConfig({
   fullyParallel: false,
   workers: 1,
   // CI absorbs genuine test flakiness with 2 retries; local runs stay strict.
+  // Strict compare on the literal "true" GitHub Actions exports, so CI="false"/CI=1 stay at 0.
   // `trace: "on-first-retry"` and `video: "retain-on-failure"` keep artifacts for retried failures.
-  retries: process.env.CI ? 2 : 0,
+  retries: process.env.CI === "true" ? 2 : 0,
   reporter: [["list"], ["html", { open: "never", outputFolder: "playwright-report" }]],
   use: {
     baseURL: process.env.COCKPIT_URL || "https://127.0.0.1:9090",
