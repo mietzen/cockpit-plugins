@@ -1,0 +1,4 @@
+Topic: code-server-user-resolution
+Decision: resolve_username()/get_user_uid() fail closed with UserResolutionError; no /etc/passwd scan, no uid 1000 fallback
+Rationale: The passwd scan returned the first uid >= 1000, so every Cockpit session (uid 1001 test-user) was served uid 1000's (nils) auth:none code-server instance -- cross-user shell/filesystem access. Guessing cannot be made safe, so the helper now errors with an actionable --user hint.
+Context: issue #159 (evidence: Debian 13 sandbox helper output {"user":"nils","uid":1000} for a test-user session)
