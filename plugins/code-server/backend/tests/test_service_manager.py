@@ -431,30 +431,140 @@ def test_has_active_cockpit_sessions():
         assert has_active_cockpit_sessions("alice") is False
 
 
-def test_cleanup_user_session_no_active_sessions():
+def test_cleanup_user_session_with_live_clients_touches_nothing():
     from backend.service_manager import cleanup_user_session
 
-    with patch("backend.service_manager.has_active_cockpit_sessions", return_value=False) as mock_active, \
-         patch("backend.service_manager.invalidate_user_token", return_value=True) as mock_inval, \
-         patch("backend.service_manager.manage_service", return_value={"success": True}) as mock_manage:
+    with patch("backend.service_manager.code_server_has_live_clients", return_value=True) as mock_live, \
+         patch("backend.service_manager.has_active_cockpit_sessions") as mock_active, \
+         patch("backend.service_manager.invalidate_user_token") as mock_inval, \
+         patch("backend.service_manager.manage_service") as mock_manage, \
+         patch("backend.service_manager.is_code_server_unit_active") as mock_unit_active:
         res = cleanup_user_session("alice")
-        assert res == {"cleaned": True, "token_invalidated": True, "service_stopped": True}
-        mock_active.assert_called_once_with("alice")
-        mock_inval.assert_called_once_with("alice")
-        mock_manage.assert_called_once_with("stop", "alice")
+
+    assert res["cleaned"] is False
+    assert res["reason"] == "active_clients_exist"
+    mock_live.assert_called_once_with("alice")
+    # A live workbench means: no logind probe, no stop, no token deletion
+    mock_active.assert_not_called()
+    mock_manage.assert_not_called()
+    mock_unit_active.assert_not_called()
+    mock_inval.assert_not_called()
 
 
-def test_cleanup_user_session_with_active_sessions():
+def test_cleanup_user_session_with_active_cockpit_sessions():
     from backend.service_manager import cleanup_user_session
 
-    with patch("backend.service_manager.has_active_cockpit_sessions", return_value=True) as mock_active, \
+    with patch("backend.service_manager.code_server_has_live_clients", return_value=False) as mock_live, \
+         patch("backend.service_manager.has_active_cockpit_sessions", return_value=True) as mock_active, \
          patch("backend.service_manager.invalidate_user_token") as mock_inval, \
          patch("backend.service_manager.manage_service") as mock_manage:
         res = cleanup_user_session("alice")
-        assert res == {"cleaned": False, "reason": "active_sessions_exist"}
-        mock_active.assert_called_once_with("alice")
-        mock_inval.assert_not_called()
-        mock_manage.assert_not_called()
+
+    assert res == {"cleaned": False, "reason": "active_sessions_exist"}
+    mock_live.assert_called_once_with("alice")
+    mock_active.assert_called_once_with("alice")
+    mock_inval.assert_not_called()
+    mock_manage.assert_not_called()
+
+
+def test_cleanup_user_session_no_clients_no_sessions_stops_then_deletes():
+    from backend.service_manager import cleanup_user_session
+
+    order = []
+
+    def fake_manage(action, user=None):
+        order.append(("manage", action, user))
+        return {"success": True, "error": None}
+
+    def fake_invalidate(user=None):
+        order.append(("invalidate", user))
+        return True
+
+    with patch("backend.service_manager.code_server_has_live_clients", return_value=False), \
+         patch("backend.service_manager.has_active_cockpit_sessions", return_value=False), \
+         patch("backend.service_manager.manage_service", side_effect=fake_manage), \
+         patch("backend.service_manager.is_code_server_unit_active", return_value=False), \
+         patch("backend.service_manager.invalidate_user_token", side_effect=fake_invalidate):
+        res = cleanup_user_session("alice")
+
+    assert res == {"cleaned": True, "token_invalidated": True, "service_stopped": True}
+    # The unit is stopped first; the token is only released once it is verified inactive
+    assert order == [("manage", "stop", "alice"), ("invalidate", "alice")]
+
+
+def test_cleanup_user_session_stop_failure_keeps_token():
+    from backend.service_manager import cleanup_user_session
+
+    failed = {"success": False, "error": "Job for code-server@alice.service failed"}
+    with patch("backend.service_manager.code_server_has_live_clients", return_value=False), \
+         patch("backend.service_manager.has_active_cockpit_sessions", return_value=False), \
+         patch("backend.service_manager.manage_service", return_value=failed), \
+         patch("backend.service_manager.is_code_server_unit_active", return_value=False), \
+         patch("backend.service_manager.invalidate_user_token") as mock_inval:
+        res = cleanup_user_session("alice")
+
+    assert res["cleaned"] is False
+    assert res["reason"] == "service_stop_failed"
+    assert res["error"] == "Job for code-server@alice.service failed"
+    assert res["token_invalidated"] is False
+    mock_inval.assert_not_called()
+
+
+def test_cleanup_user_session_unit_still_active_keeps_token():
+    from backend.service_manager import cleanup_user_session
+
+    with patch("backend.service_manager.code_server_has_live_clients", return_value=False), \
+         patch("backend.service_manager.has_active_cockpit_sessions", return_value=False), \
+         patch("backend.service_manager.manage_service", return_value={"success": True}), \
+         patch("backend.service_manager.is_code_server_unit_active", return_value=True), \
+         patch("backend.service_manager.invalidate_user_token") as mock_inval:
+        res = cleanup_user_session("alice")
+
+    assert res["cleaned"] is False
+    assert res["reason"] == "service_still_active"
+    assert res["token_invalidated"] is False
+    mock_inval.assert_not_called()
+
+
+def test_cleanup_user_session_exception_keeps_token():
+    from backend.service_manager import cleanup_user_session
+
+    with patch("backend.service_manager.code_server_has_live_clients",
+               side_effect=RuntimeError("unexpected")), \
+         patch("backend.service_manager.invalidate_user_token") as mock_inval, \
+         patch("backend.service_manager.manage_service") as mock_manage:
+        res = cleanup_user_session("alice")
+
+    assert res["cleaned"] is False
+    assert res["reason"] == "cleanup_error"
+    assert "unexpected" in res["error"]
+    assert res["token_invalidated"] is False
+    mock_inval.assert_not_called()
+    mock_manage.assert_not_called()
+
+
+def test_is_code_server_unit_active():
+    from backend.service_manager import is_code_server_unit_active
+
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="active\n")):
+        assert is_code_server_unit_active("alice") is True
+
+    with patch("subprocess.run", return_value=MagicMock(returncode=3, stdout="inactive\n")):
+        assert is_code_server_unit_active("alice") is False
+
+    with patch("subprocess.run", return_value=MagicMock(returncode=3, stdout="failed\n")):
+        assert is_code_server_unit_active("alice") is False
+
+    # systemd 257 prints active/reloading/inactive/failed/activating/deactivating/
+    # maintenance/refreshing. Anything unrecognised (e.g. "unknown") -> assume active
+    with patch("subprocess.run", return_value=MagicMock(returncode=4, stdout="unknown\n")):
+        assert is_code_server_unit_active("alice") is True
+
+    with patch("subprocess.run", return_value=MagicMock(returncode=0, stdout="")):
+        assert is_code_server_unit_active("alice") is True
+
+    with patch("subprocess.run", side_effect=FileNotFoundError("systemctl")):
+        assert is_code_server_unit_active("alice") is True
 
 
 def test_invalidate_user_token_edge_cases(tmp_path):
@@ -508,3 +618,284 @@ def test_has_active_cockpit_sessions_edge_cases():
 
 
 
+
+
+# --- /proc/net/unix layout on Linux v6.12 (St values from include/net/sock.h):
+# 01 = SS_UNCONNECTED (listener and bound/idle sockets), 02 = SS_CONNECTING,
+# 03 = SS_CONNECTED, 04 = SS_DISCONNECTING. A connected pair shows RefCount 3 on both
+# endpoints; the accepted server-side socket keeps the bound path, while the client
+# endpoint is pathless. Shape captured on a Debian 13 host with a VS Code workbench open.
+PROC_NET_UNIX_SAMPLE = """Num       RefCount Protocol Flags    Type St Inode Path
+0000000000000000: 00000002 00000000 00010000 0001 01 25030 /run/code-server/1000/code-server.sock
+0000000000000000: 00000003 00000000 00000000 0001 03 25031 /run/code-server/1000/code-server.sock
+0000000000000000: 00000003 00000000 00000000 0001 03 25032
+0000000000000000: 00000002 00000000 00010000 0001 01 25033 /run/code-server/1000.sock
+0000000000000000: 00000003 00000000 00000000 0001 03 25034 /run/code-server/1000.sock
+0000000000000000: 00000002 00000000 00010000 0001 01 25035 /run/code-server/1001/code-server.sock
+0000000000000000: 00000003 00000000 00000000 0001 03 25036 /run/code-server/1001/code-server.sock
+0000000000000000: 00000004 00000000 00000000 0001 04 25037 /run/code-server/1000/code-server.sock
+0000000000000000: 00000002 00000000 00010000 0001 01 25038 @/tmp/.X11-unix/X0
+"""
+
+CONNECTED_SOCK = "/run/code-server/1000/code-server.sock"
+
+
+def _proc_table(lines):
+    return "Num       RefCount Protocol Flags    Type St Inode Path\n" + "\n".join(lines) + "\n"
+
+
+def test_count_unix_socket_clients_counts_only_connected_sockets():
+    from backend.service_manager import count_unix_socket_clients
+
+    # listener (01) ignored; connected (03) and disconnecting (04) counted;
+    # the pathless client endpoint is ignored
+    assert count_unix_socket_clients(PROC_NET_UNIX_SAMPLE, [CONNECTED_SOCK]) == 2
+    assert count_unix_socket_clients(PROC_NET_UNIX_SAMPLE, ["/run/code-server/1000.sock"]) == 1
+    # uid 1001 entry is a different user's socket
+    assert count_unix_socket_clients(
+        PROC_NET_UNIX_SAMPLE, ["/run/code-server/1001/code-server.sock"]
+    ) == 1
+
+
+def test_count_unix_socket_clients_listener_only_is_zero():
+    from backend.service_manager import count_unix_socket_clients
+
+    listener_only = "\n".join(
+        line
+        for line in PROC_NET_UNIX_SAMPLE.splitlines()
+        if line.startswith("Num") or line.split()[5:6] == ["01"]
+    )
+    assert count_unix_socket_clients(listener_only, [CONNECTED_SOCK]) == 0
+    # No candidate paths -> nothing to match
+    assert count_unix_socket_clients(PROC_NET_UNIX_SAMPLE, []) == 0
+
+
+def test_get_code_server_socket_paths_includes_uid_and_name_variants(tmp_path):
+    from backend.service_manager import get_code_server_socket_paths
+
+    with patch("backend.service_manager.resolve_username", return_value="alice"), \
+         patch("backend.service_manager.get_user_uid", return_value=1234), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               return_value="/run/code-server/1234/code-server.sock"), \
+         patch("backend.service_manager.get_user_config_path",
+               return_value=str(tmp_path / "missing.yaml")):
+        paths = get_code_server_socket_paths("alice")
+
+    assert "/run/code-server/1234/code-server.sock" in paths
+    assert "/run/code-server/alice/code-server.sock" in paths
+    assert len(paths) == len(set(paths))
+
+
+def test_get_code_server_socket_paths_includes_flat_legacy_socket(tmp_path):
+    from backend.service_manager import get_code_server_socket_paths
+
+    with patch("backend.service_manager.resolve_username", return_value="alice"), \
+         patch("backend.service_manager.get_user_uid", return_value=1000), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               return_value="/run/code-server/1000/code-server.sock"), \
+         patch("backend.service_manager.get_user_config_path",
+               return_value=str(tmp_path / "missing.yaml")):
+        paths = get_code_server_socket_paths("alice")
+
+    # packaging/caddy/Caddyfile proxies to BOTH the nested and the flat (pre-#90) socket
+    assert "/run/code-server/1000/code-server.sock" in paths
+    assert "/run/code-server/1000.sock" in paths
+
+
+def test_get_code_server_socket_paths_includes_configured_socket(tmp_path):
+    from backend.service_manager import get_code_server_socket_paths
+
+    custom_sock = "/run/code-server/custom/cs.sock"
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("socket: %s\nsocket-mode: 0660\nauth: none\n" % custom_sock)
+
+    with patch("backend.service_manager.resolve_username", return_value="alice"), \
+         patch("backend.service_manager.get_user_uid", return_value=1000), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               return_value="/run/code-server/1000/code-server.sock"), \
+         patch("backend.service_manager.get_user_config_path", return_value=str(cfg)):
+        paths = get_code_server_socket_paths("alice")
+
+    assert custom_sock in paths
+
+
+def test_get_code_server_socket_paths_root_and_error_fallbacks(tmp_path):
+    from backend.service_manager import get_code_server_socket_paths
+
+    with patch("backend.service_manager.resolve_username", return_value="root"), \
+         patch("backend.service_manager.get_user_config_path",
+               return_value=str(tmp_path / "missing.yaml")):
+        paths = get_code_server_socket_paths("root")
+
+    assert "/run/code-server/0/code-server.sock" in paths
+    assert "/run/code-server/0.sock" in paths
+    # get_user_uid() falls back to 1000 for root: that must not leak into root's set
+    assert "/run/code-server/1000.sock" not in paths
+
+    # Resolution failures must not raise; uid/name variants are simply skipped
+    with patch("backend.service_manager.resolve_username", side_effect=RuntimeError("no passwd")), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               side_effect=RuntimeError("boom")), \
+         patch("backend.service_manager.get_user_uid", side_effect=RuntimeError("boom")), \
+         patch("backend.service_manager.get_user_config_path",
+               side_effect=RuntimeError("boom")), \
+         patch("backend.service_manager.parse_code_server_config",
+               side_effect=RuntimeError("boom")):
+        assert get_code_server_socket_paths("ghost") == []
+
+
+def test_get_code_server_socket_paths_skips_unreadable_config(tmp_path):
+    from backend.service_manager import get_code_server_socket_paths
+
+    with patch("backend.service_manager.resolve_username", return_value="alice"), \
+         patch("backend.service_manager.get_user_uid", return_value=1000), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               return_value="/run/code-server/1000/code-server.sock"), \
+         patch("backend.service_manager.get_user_config_path",
+               return_value=str(tmp_path / "config.yaml")), \
+         patch("backend.service_manager.parse_code_server_config",
+               side_effect=RuntimeError("unparsable")):
+        paths = get_code_server_socket_paths("alice")
+
+    assert paths[0] == "/run/code-server/1000/code-server.sock"
+    assert "/run/code-server/1000.sock" in paths
+
+
+def test_code_server_has_live_clients_detects_connected_client(tmp_path):
+    from backend.service_manager import code_server_has_live_clients
+
+    proc_file = tmp_path / "unix"
+    proc_file.write_text(PROC_NET_UNIX_SAMPLE)
+    with patch("backend.service_manager.get_code_server_socket_paths", return_value=[CONNECTED_SOCK]), \
+         patch("backend.service_manager.PROC_NET_UNIX_PATH", str(proc_file)):
+        assert code_server_has_live_clients("alice") is True
+
+
+def test_code_server_has_live_clients_detects_client_on_flat_legacy_socket(tmp_path):
+    from backend.service_manager import code_server_has_live_clients
+
+    flat_sock = "/run/code-server/1000.sock"
+    proc_file = tmp_path / "unix"
+    proc_file.write_text(
+        _proc_table(
+            [
+                "0000000000000000: 00000002 00000000 00010000 0001 01 25033 " + flat_sock,
+                "0000000000000000: 00000003 00000000 00000000 0001 03 25034 " + flat_sock,
+            ]
+        )
+    )
+
+    with patch("backend.service_manager.resolve_username", return_value="alice"), \
+         patch("backend.service_manager.get_user_uid", return_value=1000), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               return_value="/run/code-server/1000/code-server.sock"), \
+         patch("backend.service_manager.get_user_config_path",
+               return_value=str(tmp_path / "missing.yaml")), \
+         patch("backend.service_manager.PROC_NET_UNIX_PATH", str(proc_file)):
+        assert code_server_has_live_clients("alice") is True
+
+
+def test_code_server_has_live_clients_detects_client_on_configured_socket(tmp_path):
+    from backend.service_manager import code_server_has_live_clients
+
+    custom_sock = "/run/code-server/custom/cs.sock"
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("socket: %s\nsocket-mode: 0660\nauth: none\n" % custom_sock)
+    proc_file = tmp_path / "unix"
+    proc_file.write_text(
+        _proc_table(
+            [
+                "0000000000000000: 00000002 00000000 00010000 0001 01 26001 " + custom_sock,
+                "0000000000000000: 00000003 00000000 00000000 0001 03 26002 " + custom_sock,
+            ]
+        )
+    )
+
+    with patch("backend.service_manager.resolve_username", return_value="alice"), \
+         patch("backend.service_manager.get_user_uid", return_value=1000), \
+         patch("backend.service_manager.get_default_socket_path_for_user",
+               return_value="/run/code-server/1000/code-server.sock"), \
+         patch("backend.service_manager.get_user_config_path", return_value=str(cfg)), \
+         patch("backend.service_manager.PROC_NET_UNIX_PATH", str(proc_file)):
+        assert code_server_has_live_clients("alice") is True
+
+
+def test_code_server_has_live_clients_false_when_only_listener_is_bound(tmp_path):
+    from backend.service_manager import code_server_has_live_clients
+
+    listener_only = "\n".join(
+        line
+        for line in PROC_NET_UNIX_SAMPLE.splitlines()
+        if line.startswith("Num") or line.split()[5:6] == ["01"]
+    )
+    proc_file = tmp_path / "unix"
+    proc_file.write_text(listener_only)
+    with patch("backend.service_manager.get_code_server_socket_paths", return_value=[CONNECTED_SOCK]), \
+         patch("backend.service_manager.PROC_NET_UNIX_PATH", str(proc_file)):
+        assert code_server_has_live_clients("alice") is False
+
+
+def test_code_server_has_live_clients_fail_safe_when_proc_unavailable():
+    from backend.service_manager import code_server_has_live_clients
+
+    with patch("backend.service_manager.get_code_server_socket_paths", return_value=[CONNECTED_SOCK]), \
+         patch("backend.service_manager._read_proc_net_unix",
+               side_effect=FileNotFoundError("/proc/net/unix")):
+        assert code_server_has_live_clients("alice") is True
+
+
+def test_read_proc_net_unix_reads_from_path(tmp_path):
+    from backend.service_manager import _read_proc_net_unix
+
+    proc_file = tmp_path / "unix"
+    proc_file.write_text(PROC_NET_UNIX_SAMPLE)
+    assert CONNECTED_SOCK in _read_proc_net_unix(str(proc_file))
+
+
+def test_read_proc_net_unix_rejects_truncated_table(tmp_path):
+    from backend.service_manager import PROC_NET_UNIX_MAX_BYTES, _read_proc_net_unix
+
+    oversized = tmp_path / "unix-oversized"
+    oversized.write_bytes(b"x" * (PROC_NET_UNIX_MAX_BYTES + 1))
+    with pytest.raises(ValueError):
+        _read_proc_net_unix(str(oversized))
+
+    exact = tmp_path / "unix-exact"
+    exact.write_bytes(b"x" * PROC_NET_UNIX_MAX_BYTES)
+    assert len(_read_proc_net_unix(str(exact))) == PROC_NET_UNIX_MAX_BYTES
+
+
+def test_code_server_has_live_clients_true_when_table_exceeds_read_cap(tmp_path):
+    """Regression (#158 review): a capped read hides the client row and fails OPEN.
+
+    Kernel socket rows are emitted in hash-bucket order, so on a large table the
+    connected client endpoint can sit beyond any fixed read cap. A truncated table
+    must be treated as "clients may be connected", never as "no clients".
+    """
+    from backend.service_manager import PROC_NET_UNIX_MAX_BYTES, code_server_has_live_clients
+
+    lines = []
+    written = 0
+    index = 0
+    while written <= PROC_NET_UNIX_MAX_BYTES + 4096:
+        line = (
+            "0000000000000000: 00000002 00000000 00010000 0001 01 %06d "
+            "/run/unrelated/socket-%06d.sock" % (index, index)
+        )
+        lines.append(line)
+        written += len(line) + 1
+        index += 1
+
+    lines.append(
+        "0000000000000000: 00000003 00000000 00000000 0001 03 900001 " + CONNECTED_SOCK
+    )
+    table = _proc_table(lines)
+    assert len(table) > PROC_NET_UNIX_MAX_BYTES
+    assert table.index(CONNECTED_SOCK) > PROC_NET_UNIX_MAX_BYTES
+
+    proc_file = tmp_path / "unix"
+    proc_file.write_text(table)
+
+    with patch("backend.service_manager.get_code_server_socket_paths", return_value=[CONNECTED_SOCK]), \
+         patch("backend.service_manager.PROC_NET_UNIX_PATH", str(proc_file)):
+        assert code_server_has_live_clients("alice") is True
