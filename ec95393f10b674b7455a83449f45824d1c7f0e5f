@@ -1,0 +1,4 @@
+Topic: code-server-boot-order
+Decision: Route every root-side runtime-dir create/repair through a new symlink-proof helper (backend/runtime_dir.py: O_NOFOLLOW|O_DIRECTORY open + fchmod/fchown on the descriptor), drop the 1777 runtime parent to 0755 root:root (tmpfiles.d + postinst), and add RestartSec=10s to the unit drop-in that disables the start limit
+Rationale: Review of PR #169 demonstrated a local privilege escalation: the 1777 parent let any user plant /run/code-server/<uid> -> /etc and the root ExecStartPre chmod 0700 + chowned the target (CWE-59). Separately, StartLimitIntervalSec=0 without RestartSec turned any persistent failure into a ~10/s restart loop. Both are fixed at the source rather than documented
+Context: PR #169 review (blocking findings 1 and 2)
