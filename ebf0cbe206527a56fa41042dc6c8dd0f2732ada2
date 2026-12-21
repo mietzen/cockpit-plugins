@@ -1,0 +1,4 @@
+Topic: code-server-fail-closed
+Decision: normalizeUid() in src/session.ts is the single uid validator used by hasResolvedSession, getCodeServerUrl and buildSessionCookie; the status mock carries no session and a non-object helper answer throws; pure logic is gated by node unit tests in CI and the E2E asserts the fail-closed contract plus cookie/iframe uid agreement
+Rationale: a mock or a partial answer carrying a uid/token is the same fail-open bug as `uid ?? 1000` (cookie + iframe for an account the backend never named), and split validation let a cookie be written for a uid no iframe would render
+Context: issue #164, PR #165 reviewer findings 1-3; CI E2E previously passed only because the denied helper fell back to uid 1000
