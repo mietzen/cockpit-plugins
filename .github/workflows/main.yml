@@ -81,6 +81,15 @@ jobs:
           npm ci
           VITE_COVERAGE=true npm --prefix plugins/${{ matrix.plugin }} run build
 
+      - name: Frontend Logic Unit Tests (fail-closed cookie/session contract)
+        # src/session.ts + src/api/codeServerClient.ts carry the fail-closed
+        # contract from #164 (no guessed uid, no mock as a status fallback, one
+        # uid normaliser for cookie and iframe). They are unit-tested in plain
+        # node (esbuild bundles the test) and this step is a hard gate; gated to
+        # the code-server leg so the other plugins do not pay for it.
+        if: matrix.plugin == 'code-server'
+        run: npm --prefix plugins/code-server run test:unit
+
       - name: Package Plugin (.deb & .rpm) - Build Pass 1
         run: |
           mkdir -p dist-debs dist-rpms

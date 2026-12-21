@@ -28,7 +28,8 @@ export interface CodeServerConfigData {
 export interface CodeServerStatus {
   status: "ok" | "error";
   user?: string;
-  uid?: number;
+  /** The helper's uid; number from JSON, string only in fixtures. */
+  uid?: number | string;
   token?: string;
   /**
    * Machine-readable failure code from the helper (e.g. "user-unresolved" when
@@ -56,43 +57,3 @@ export interface SessionError {
   /** Backend `code`, e.g. "user-unresolved". */
   code?: string;
 }
-
-/**
- * Build the proxied workbench URL for an explicit session user.
- *
- * FAIL CLOSED: there is deliberately no fallback uid here. This used to default
- * to `uid ?? 1000`, which silently rendered whichever account owns uid 1000 —
- * i.e. ANOTHER USER's code-server (its unix socket runs with `auth: none`), with
- * their files, shell and credentials. If the backend did not name the session
- * user and hand us its token, the caller must render an error state; returning
- * `null` makes that impossible to get wrong by accident.
- */
-export const getCodeServerUrl = (
-  uid?: number | string | null,
-  token?: string | null,
-): string | null => {
-  const rawUid = typeof uid === "number" ? String(uid) : (uid ?? "").toString().trim();
-
-  // No uid -> no target. Never invent one.
-  if (!/^\d+$/.test(rawUid)) {
-    return null;
-  }
-
-  // No token -> the proxy would reject the request anyway; and without a
-  // resolved session user a bare base URL would hit a guessed account.
-  if (!token) {
-    return null;
-  }
-
-  return `/code-server/${rawUid}/?token=${encodeURIComponent(token)}`;
-};
-
-/** True when the status response names a session user we may render. */
-export const hasResolvedSession = (
-  data?: CodeServerStatus | null,
-): data is CodeServerStatus & { uid: number; token: string } =>
-  !!data &&
-  data.status !== "error" &&
-  data.uid !== undefined &&
-  data.uid !== null &&
-  !!data.token;

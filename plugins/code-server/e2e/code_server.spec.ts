@@ -129,14 +129,88 @@ test.describe.serial("Cockpit Code Server E2E Test Suite", () => {
 
     const frame = await getFrame();
     await frame.locator("#root").waitFor({ state: "attached", timeout: 20000 });
-    const contentLocator = frame.locator("iframe[title*='Code'], h2:has-text('Code-Server is Stopped'), h2:has-text('Install')").first();
+    const contentLocator = frame
+      .locator(
+        "iframe[title*='Code'], h2:has-text('Code-Server is Stopped'), h2:has-text('Install'), " +
+          "h2:has-text('Could not determine the VS Code Server instance')"
+      )
+      .first();
     await contentLocator.waitFor({ state: "visible", timeout: 25000 });
     expect(await contentLocator.isVisible()).toBeTruthy();
 
     await saveScreenshot(page, "cs-01-overview-dark.png");
   });
 
-  test("02. Verify Overlay Controls and Actions", async () => {
+  // A backend answer that names a session. The uid is deliberately NOT 1000:
+  // a hardcoded fallback (the bug #164 removes) would show up as 1000 in the
+  // iframe src and in the cookie Path below.
+  const STUB_UID = 4321;
+  const STUB_TOKEN = "e2e-token";
+  const STUB_STATUS = JSON.stringify({
+    status: "ok",
+    user: "test-user",
+    uid: STUB_UID,
+    token: STUB_TOKEN,
+    binary: { installed: true, version: "4.96.4", path: "/usr/bin/code-server" },
+    service: {
+      unit: "code-server@test-user.service",
+      active: true,
+      state: "active",
+      enabled: true,
+      pid: 1,
+      started_at: null,
+    },
+    config: { host: "127.0.0.1", port: 8080, auth: "none", cert: false },
+    config_path: "/home/test-user/.config/code-server/config.yaml",
+  });
+
+  const csTokenCookies = async () =>
+    (await page.context().cookies()).filter((cookie) => cookie.name === "cs_token");
+
+  test("02. Fail closed without a session, then honour the backend-named uid", async () => {
+    const frame = await getFrame();
+    const failClosedPanel = frame.locator(
+      "h2:has-text('Could not determine the VS Code Server instance')"
+    );
+
+    if ((await failClosedPanel.count()) > 0) {
+      // No superuser bridge in this environment, so the helper call is denied.
+      // The UI must refuse to render a workbench instead of guessing a uid, and
+      // must not plant a cs_token cookie for an account nobody resolved.
+      expect(await frame.locator("iframe[title='Code-Server']").count()).toBe(0);
+      expect(await csTokenCookies()).toHaveLength(0);
+      await saveScreenshot(page, "cs-02-fail-closed.png");
+
+      // Hand the UI a real backend answer naming uid 4321 and retry.
+      await frame.evaluate((statusJson) => {
+        (window as any).cockpit.spawn = () => Promise.resolve(statusJson);
+      }, STUB_STATUS);
+      await frame.locator("button:has-text('Retry')").click();
+    } else if ((await frame.locator("button:has-text('Install code-server')").count()) > 0) {
+      test.skip(true, "code-server is not installed in this environment");
+    }
+
+    const ideIframe = frame.locator("iframe[title='Code-Server']").first();
+    await ideIframe.waitFor({ state: "visible", timeout: 20000 });
+
+    const src = (await ideIframe.getAttribute("src")) || "";
+    const uidFromSrc = /^\/code-server\/([^/]+)\//.exec(src)?.[1];
+    expect(uidFromSrc, `iframe src ${src}`).toMatch(/^\d+$/);
+
+    // The cookie must be scoped to exactly the uid the iframe embeds: one
+    // normaliser feeds both, so a split brain cannot survive here.
+    const cookies = await csTokenCookies();
+    expect(cookies).toHaveLength(1);
+    expect(cookies[0].path).toBe(`/code-server/${uidFromSrc}/`);
+    expect(cookies[0].secure).toBe(true);
+    expect(cookies[0].sameSite?.toLowerCase()).toBe("lax");
+
+    // The fail-closed panel must be gone once a session is resolved.
+    expect(await failClosedPanel.count()).toBe(0);
+    await saveScreenshot(page, "cs-03-workbench.png");
+  });
+
+  test("03. Verify Overlay Controls and Actions", async () => {
     const frame = await getFrame();
 
     const actionLocator = frame.locator("button[aria-label='Open in New Tab'], button:has-text('Open in New Tab'), button:has-text('Start Service'), button:has-text('Install code-server')").first();
@@ -144,7 +218,7 @@ test.describe.serial("Cockpit Code Server E2E Test Suite", () => {
     expect(await actionLocator.isVisible()).toBeTruthy();
   });
 
-  test("03. Verify embedded IDE iframe", async () => {
+  test("04. Verify embedded IDE iframe", async () => {
     const frame = await getFrame();
 
     const ideIframe = frame.locator("iframe[title='Code-Server'], iframe[title='VS Code Server']").first();

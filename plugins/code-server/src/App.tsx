@@ -10,22 +10,17 @@ import {
 } from "@patternfly/react-core";
 import { useCockpitTheme } from "@cockpit-plugins/common";
 
-import { CodeServerStatus, SessionError, hasResolvedSession } from "./types";
+import { CodeServerStatus, SessionError } from "./types";
+import {
+  buildSessionCookie,
+  describeFailure,
+  hasResolvedSession,
+  normalizeUid,
+} from "./session";
 import { codeServerApi, DEFAULT_MOCK_STATUS } from "./api/codeServerClient";
 import { CodeServerIframe } from "./components/CodeServerIframe";
 import { InstallPrompt } from "./components/InstallPrompt";
 import { SessionUnavailable } from "./components/SessionUnavailable";
-
-/** One-line detail for a failed or partial status refresh. */
-const describeFailure = (
-  detail?: { error?: string; code?: string } | string | null
-): string => {
-  if (typeof detail === "string") {
-    return detail;
-  }
-  const parts = [detail?.error, detail?.code].filter(Boolean) as string[];
-  return parts.length ? parts.join(" — ") : "The backend did not return a session user.";
-};
 
 export const App: React.FC = () => {
   useCockpitTheme();
@@ -63,7 +58,12 @@ export const App: React.FC = () => {
         await codeServerApi.serviceAction("start");
         data = await codeServerApi.getStatus();
       }
-      if (!hasResolvedSession(data)) {
+      // One normaliser feeds the guard, the cookie and (via getCodeServerUrl)
+      // the iframe URL, so the cookie Path and the iframe can never disagree -
+      // e.g. " 1001 " is "1001" in both places, and garbage is rejected here.
+      const uid = normalizeUid(data?.uid);
+
+      if (!hasResolvedSession(data) || uid === null) {
         // No fallback uid, ever: guessing one (previously `data.uid ?? 1000`)
         // embedded ANOTHER USER's code-server, whose socket runs with
         // `auth: none`. A response without a session user never yields a cookie
@@ -82,10 +82,13 @@ export const App: React.FC = () => {
         return;
       }
 
-      // Normal path — the helper named the session user, so cookie and URL keep
-      // exactly the shape main uses (including Max-Age=604800).
+      // Normal path — cookie and URL keep exactly the shape main uses (including
+      // Max-Age=604800); session.ts owns the attribute list.
       everResolved.current = true;
-      document.cookie = `cs_token=${encodeURIComponent(data.token)}; path=/code-server/${data.uid}/; SameSite=Lax; Secure; Max-Age=604800`;
+      const cookie = buildSessionCookie(uid, data.token);
+      if (cookie) {
+        document.cookie = cookie;
+      }
       setSessionError(null);
       setRefreshWarning(null);
       setStatus(data);

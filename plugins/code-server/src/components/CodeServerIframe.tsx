@@ -9,7 +9,8 @@ import {
   Tooltip,
 } from "@patternfly/react-core";
 import { PlayIcon, ExclamationTriangleIcon, ExternalLinkAltIcon } from "@patternfly/react-icons";
-import { CodeServerStatus, getCodeServerUrl } from "../types";
+import { CodeServerStatus } from "../types";
+import { getCodeServerUrl } from "../session";
 
 export interface CodeServerIframeProps {
   status: CodeServerStatus;

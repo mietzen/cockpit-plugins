@@ -8,6 +8,9 @@ CADDYFILE_PATH = (
     REPO_ROOT / "plugins" / "code-server" / "packaging" / "caddy" / "Caddyfile"
 )
 APP_TSX_PATH = REPO_ROOT / "plugins" / "code-server" / "src" / "App.tsx"
+# The cookie template lives in the pure session module; App.tsx only calls
+# buildSessionCookie(), so the attribute list has exactly one home.
+SESSION_TS_PATH = REPO_ROOT / "plugins" / "code-server" / "src" / "session.ts"
 TMPFILES_PATH = (
     REPO_ROOT
     / "plugins"
@@ -40,10 +43,10 @@ COOKIE_MAX_AGE = 604800
 MAX_AGE_UPPER_BOUND = 30 * 24 * 60 * 60
 
 # Shape of the JS cookie template, e.g.
-#   document.cookie = `cs_token=${encodeURIComponent(data.token)}; path=...`
+#   return `cs_token=${encodeURIComponent(token)}; path=/code-server/${rawUid}/; ...`
 # The uid expression inside the path may be spelled any way (uid, data.uid, a
 # helper call, ...): only the contract is asserted, never one variable name.
-FRONTEND_COOKIE_TEMPLATE_RE = re.compile(r"document\.cookie\s*=\s*`([^`]*)`")
+COOKIE_TEMPLATE_RE = re.compile(r"`([^`]*)`")
 # Path scoped to the code-server uid: a template expression between
 # "/code-server/" and the trailing "/" - never "/" and never a bare literal.
 FRONTEND_UID_SCOPED_PATH_RE = re.compile(r"/code-server/\$\{[^}]+\}/")
@@ -167,9 +170,9 @@ def test_caddy_set_cookie_attributes():
 
 
 def _frontend_cookie_template() -> str:
-    """The one cs_token cookie template App.tsx assigns to document.cookie."""
-    content = APP_TSX_PATH.read_text(encoding="utf-8")
-    templates = FRONTEND_COOKIE_TEMPLATE_RE.findall(content)
+    """The one cs_token cookie template the frontend builds."""
+    content = SESSION_TS_PATH.read_text(encoding="utf-8")
+    templates = COOKIE_TEMPLATE_RE.findall(content)
     token_cookies = [
         template
         for template in templates
@@ -177,8 +180,8 @@ def _frontend_cookie_template() -> str:
     ]
 
     assert len(token_cookies) == 1, (
-        "App.tsx must assign exactly one "
-        f"'{CS_TOKEN_NAME}=...' cookie to document.cookie, found {len(token_cookies)}"
+        "the frontend must build exactly one "
+        f"'{CS_TOKEN_NAME}=...' cookie template, found {len(token_cookies)}"
     )
     return token_cookies[0].strip()
 
@@ -200,8 +203,8 @@ def _uid_path_shape(path: str) -> str:
 def test_frontend_cookie_matches_caddy_cookie():
     """App.tsx belt-and-braces cookie must mirror the Caddy-emitted attributes.
 
-    Asserted structurally (not by matching App.tsx source spelling) so the uid
-    may be expressed as ``uid``, ``data.uid`` or a helper call while every
+    Asserted structurally (not by matching source spelling) so the uid may be
+    expressed as ``uid``, ``data.uid`` or a helper call while every
     security-relevant attribute still has to be present.
     """
     template = _frontend_cookie_template()
@@ -241,3 +244,10 @@ def test_frontend_cookie_matches_caddy_cookie():
     assert attributes.get("max-age") == str(COOKIE_MAX_AGE), (
         f"cookie must carry Max-Age={COOKIE_MAX_AGE}, got {attributes.get('max-age')!r}"
     )
+
+    # Invariant 7 - single source of truth: App.tsx must not hand-roll the
+    # cookie string, otherwise the attributes above could drift from the one
+    # actually written to the browser.
+    app = APP_TSX_PATH.read_text(encoding="utf-8")
+    assert "buildSessionCookie(" in app
+    assert "document.cookie = `" not in app
