@@ -1,0 +1,52 @@
+# Auto Merge Dependabot
+#
+# Why a GitHub App token is mandatory here (do NOT swap in secrets.GITHUB_TOKEN):
+#   1. GITHUB_TOKEN is not permitted to approve a pull request, so the
+#      `gh pr review --approve` step can never satisfy a required review.
+#   2. Pull requests opened with GITHUB_TOKEN have their CI held as
+#      `action_required`, so the checks never report a real result and
+#      auto-merge would never fire.
+# The App token (secrets.APP_ID / secrets.APP_PRIVATE_KEY) acts as a real
+# identity: it can approve, and the checks it triggers run normally.
+#
+# Ported from mietzen/porkbun-ddns (.github/workflows/auto-merge-dependabot.yml),
+# identical in oisd-blocklist-mirror.
+#
+# `synchronize` is required so a Dependabot rebase/update re-arms auto-merge
+# after a force-push: GitHub drops a pending auto-merge request whenever the
+# head branch is rewritten, so the workflow must run again to re-enable it.
+name: Auto Merge Dependabot
+on:
+  pull_request:
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+    branches:
+      - "main"
+
+permissions:
+  pull-requests: write
+  contents: write
+
+jobs:
+  auto-merge:
+    name: "Auto Merge Dependabot PR"
+    runs-on: ubuntu-26.04
+    if: github.actor == 'dependabot[bot]'
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/create-github-app-token@v3
+        id: generate-token
+        with:
+          client-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      - name: Enable Pull Request Automerge
+        run: gh pr merge --squash --auto "${{ github.event.pull_request.number }}"
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
+      - name: Auto approve
+        run: gh pr review --approve "${{ github.event.pull_request.number }}"
+        env:
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}
