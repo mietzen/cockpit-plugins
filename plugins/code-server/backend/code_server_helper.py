@@ -149,11 +149,16 @@ def handle_command(args: List[str]) -> Dict[str, Any]:
             if success:
                 return {"status": "ok", "message": "Configuration saved"}
             return {"status": "error", "error": "Failed to write configuration file"}
+        except UserResolutionError:
+            # Never downgrade fail-closed resolution to a generic error: let
+            # main() attach the shared {"code": "user-unresolved"} envelope.
+            raise
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
     elif parsed.action == "install":
-        res = install_code_server()
+        # Resolve the caller before any install work happens.
+        res = install_code_server(username=parsed.user)
         if res.get("success"):
             return {"status": "ok", "message": "Code server installed successfully", "output": res.get("output")}
         return {"status": "error", "error": res.get("error"), "output": res.get("output")}

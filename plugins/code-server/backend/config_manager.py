@@ -178,9 +178,11 @@ def get_user_config_path(username: Optional[str] = None) -> str:
 
 
 def parse_code_server_config(path: str, username: Optional[str] = None) -> CodeServerConfig:
-    default_socket = get_default_socket_path_for_user(username)
     if not os.path.isfile(path):
-        return CodeServerConfig(socket=default_socket, socket_mode=DEFAULT_SOCKET_MODE)
+        return CodeServerConfig(
+            socket=get_default_socket_path_for_user(username),
+            socket_mode=DEFAULT_SOCKET_MODE,
+        )
 
     raw_data: Dict[str, Any] = {}
     has_explicit_target = False
@@ -226,7 +228,9 @@ def parse_code_server_config(path: str, username: Optional[str] = None) -> CodeS
         pass
 
     if not has_explicit_target:
-        raw_data["socket"] = default_socket
+        # Resolved here, not up front: an explicitly configured socket/bind-addr is
+        # authoritative and must not depend on being able to resolve the account.
+        raw_data["socket"] = get_default_socket_path_for_user(username)
         raw_data["socket_mode"] = DEFAULT_SOCKET_MODE
 
     if not raw_data.get("auth"):

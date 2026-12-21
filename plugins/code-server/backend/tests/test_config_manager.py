@@ -156,6 +156,28 @@ def test_get_user_uid_raises_instead_of_returning_1000():
         assert "--user" in str(excinfo.value)
 
 
+def test_parse_honours_explicit_socket_when_account_unresolvable():
+    """An explicit socket in config.yaml is authoritative: no account lookup needed."""
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".yaml") as f:
+        f.write("socket: /run/code-server/custom/cs.sock\nsocket-mode: 666\nauth: none\n")
+        explicit_path = f.name
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".yaml") as f:
+        f.write("auth: none\n")
+        implicit_path = f.name
+
+    try:
+        with patch.dict(os.environ, {"LOGNAME": "root", "USER": "root"}, clear=True):
+            assert parse_code_server_config(explicit_path, "ghost-account").socket == (
+                "/run/code-server/custom/cs.sock"
+            )
+            # Without an explicit target the default socket still fails closed.
+            with pytest.raises(UserResolutionError):
+                parse_code_server_config(implicit_path, None)
+    finally:
+        os.remove(explicit_path)
+        os.remove(implicit_path)
+
+
 def test_normal_non_root_user_still_resolves():
     with patch.dict(os.environ, {"LOGNAME": "larissa", "USER": "larissa"}, clear=True), \
          patch("pwd.getpwnam", return_value=fake_pw("larissa", 1001)):
