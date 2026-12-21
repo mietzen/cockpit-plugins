@@ -1,0 +1,4 @@
+Topic: file-sharing-e2e
+Decision: Review follow-up on test 11 - corrected the settle-wait comment to name the real cause (Popper.js applies its measured position asynchronously after mount; PF Popper defaults animationDuration/entryDelay/exitDelay to 0, so it is not a fade/scale), added an explicit 5000ms timeout to the kebab click, and documented the passdb-only delete contract in test 23.
+Rationale: Comment must describe the mechanism it waits for; an unbounded kebab click could eat the whole 60s per-test budget; test 23's delete now targets 'test-user' because test 11 really removed 'runner' - passdb-only (smbpasswd -x), Unix account and Cockpit login unaffected, so no later assertion may depend on the deleted Samba user.
+Context: reviewer approved PR #152 with 3 nits; nits 1+2 plus the clarifying comment fixed here, nit 3 (smbUser fallback) accepted as-is for CI; issue #147
