@@ -6,7 +6,7 @@ import secrets
 import shutil
 import subprocess
 import urllib.request
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Iterable, List, Optional
 
 ALLOWED_ACTIONS = {"start", "stop", "restart", "enable", "disable", "reload"}
 PASSWORD_TOKEN_BYTES = 24
@@ -18,6 +18,24 @@ LOGINCTL_TIMEOUT_SEC = 5
 SERVICE_COCKPIT = "cockpit"
 SESSION_ACTIVE_STATES = ("active", "online")
 REASON_ACTIVE_SESSIONS = "active_sessions_exist"
+REASON_ACTIVE_CLIENTS = "active_clients_exist"
+REASON_STOP_FAILED = "service_stop_failed"
+REASON_SERVICE_STILL_ACTIVE = "service_still_active"
+REASON_CLEANUP_ERROR = "cleanup_error"
+
+# /proc/net/unix layout, whitespace separated:
+#   Num: RefCount Protocol Flags Type St Inode Path
+# Field 6 (index 5) is the socket state, field 8 (index 7) the bound/peer path.
+# 01 = listening, 02 = connected, 03 = disconnecting.
+PROC_NET_UNIX_PATH = "/proc/net/unix"
+PROC_NET_UNIX_MAX_BYTES = 2 * 1024 * 1024
+UNIX_SOCK_STATE_FIELD = 5
+UNIX_SOCK_PATH_FIELD = 7
+UNIX_SOCK_MIN_FIELDS = 8
+UNIX_SOCK_STATE_LISTENING = "01"
+CODE_SERVER_SOCKET_NAME = "code-server.sock"
+# Only these unit states prove that no client can be attached any more.
+UNIT_INACTIVE_STATES = ("inactive", "failed", "unknown")
 
 
 def get_binary_info() -> Dict[str, Any]:
@@ -228,20 +246,155 @@ def has_active_cockpit_sessions(username: str) -> bool:
     return False
 
 
+def get_code_server_socket_paths(username: Optional[str] = None) -> List[str]:
+    # Candidate unix sockets backing this user's code-server instance
+    paths: List[str] = []
+
+    def _add(path: Optional[str]) -> None:
+        if path and path not in paths:
+            paths.append(path)
+
+    try:
+        user = resolve_username(username)
+    except Exception:
+        user = None
+
+    if user == "root":
+        _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, "0", CODE_SERVER_SOCKET_NAME))
+        return paths
+
+    try:
+        _add(get_default_socket_path_for_user(username))
+    except Exception:
+        pass
+    try:
+        _add(
+            os.path.join(
+                RUN_CODE_SERVER_BASE_DIR,
+                str(get_user_uid(username)),
+                CODE_SERVER_SOCKET_NAME,
+            )
+        )
+    except Exception:
+        pass
+    if user:
+        # Per-username socket variant written by code-server@.service drop-ins
+        _add(os.path.join(RUN_CODE_SERVER_BASE_DIR, user, CODE_SERVER_SOCKET_NAME))
+
+    return paths
+
+
+def _read_proc_net_unix(path: str = PROC_NET_UNIX_PATH) -> str:
+    # Bounded read: the kernel socket table is small, but never load it unbounded
+    with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        return handle.read(PROC_NET_UNIX_MAX_BYTES)
+
+
+def count_unix_socket_clients(proc_net_unix_text: str, socket_paths: Iterable[str]) -> int:
+    # Count connected endpoints bound to any of the given socket paths
+    wanted = {path for path in socket_paths if path}
+    if not wanted:
+        return 0
+
+    clients = 0
+    for line in proc_net_unix_text.splitlines():
+        fields = line.split()
+        if len(fields) < UNIX_SOCK_MIN_FIELDS:
+            # Header line or unnamed (pathless) socket
+            continue
+        if fields[UNIX_SOCK_STATE_FIELD] == UNIX_SOCK_STATE_LISTENING:
+            continue
+        if fields[UNIX_SOCK_PATH_FIELD] in wanted:
+            clients += 1
+
+    return clients
+
+
+def code_server_has_live_clients(username: Optional[str] = None) -> bool:
+    # Detect live clients on the user's code-server unix socket (pure Python, no `ss`)
+    try:
+        socket_paths = get_code_server_socket_paths(username)
+        proc_net_unix = _read_proc_net_unix()
+        return count_unix_socket_clients(proc_net_unix, socket_paths) > 0
+    except Exception:
+        # Fail-safe: unable to prove that nobody is connected
+        return True
+
+
+def is_code_server_unit_active(username: Optional[str] = None) -> bool:
+    # True unless systemd proves that the user's code-server unit is not active
+    unit_name = get_service_unit_name(username)
+    try:
+        proc = subprocess.run(
+            ["systemctl", "is-active", unit_name],
+            capture_output=True,
+            text=True,
+            timeout=LOGINCTL_TIMEOUT_SEC,
+        )
+    except Exception:
+        # Fail-safe: unverifiable state must not lead to token deletion
+        return True
+
+    output = (proc.stdout or "").strip().splitlines()
+    state = output[0].strip() if output and output[0].strip() else ""
+    if not state:
+        return True
+
+    return state not in UNIT_INACTIVE_STATES
+
+
 def cleanup_user_session(username: str) -> Dict[str, Any]:
-    # Check if user has active Cockpit sessions remaining
-    if not has_active_cockpit_sessions(username):
-        invalidate_user_token(username)
-        manage_service("stop", username)
+    try:
+        return _cleanup_user_session(username)
+    except Exception as e:
+        # Fail-safe: never invalidate a token from an unexpected code path
         return {
-            "cleaned": True,
-            "token_invalidated": True,
-            "service_stopped": True,
+            "cleaned": False,
+            "reason": REASON_CLEANUP_ERROR,
+            "error": str(e),
+            "token_invalidated": False,
         }
 
+
+def _cleanup_user_session(username: str) -> Dict[str, Any]:
+    # A live workbench/client owns the shared service: touching it kills the session
+    if code_server_has_live_clients(username):
+        return {
+            "cleaned": False,
+            "reason": REASON_ACTIVE_CLIENTS,
+        }
+
+    # Another Cockpit session of this user is still logged in
+    if has_active_cockpit_sessions(username):
+        return {
+            "cleaned": False,
+            "reason": REASON_ACTIVE_SESSIONS,
+        }
+
+    # No consumer left: stop the unit first, release the token only afterwards
+    stop_result = manage_service("stop", username)
+    if not stop_result.get("success"):
+        return {
+            "cleaned": False,
+            "reason": REASON_STOP_FAILED,
+            "error": stop_result.get("error"),
+            "token_invalidated": False,
+        }
+
+    # Guard: never revoke a token while the unit can still accept clients
+    if is_code_server_unit_active(username):
+        return {
+            "cleaned": False,
+            "reason": REASON_SERVICE_STILL_ACTIVE,
+            "error": "code-server unit is still active; token preserved",
+            "token_invalidated": False,
+        }
+
+    invalidate_user_token(username)
     return {
-        "cleaned": False,
-        "reason": REASON_ACTIVE_SESSIONS,
+        "cleaned": True,
+        "token_invalidated": True,
+        "service_stopped": True,
     }
 
 
