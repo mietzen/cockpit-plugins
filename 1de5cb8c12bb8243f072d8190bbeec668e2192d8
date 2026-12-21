@@ -1,0 +1,4 @@
+Topic: code-server/session-cleanup
+Decision: cleanup_user_session() never stops the unit or revokes the token while a live client is attached; it stops first and deletes the token only after `systemctl is-active` reports inactive.
+Rationale: code-server@<user>.service is long-lived and shared. Stopping it on any single Cockpit session close killed open VS Code workbenches (WS close 1006) and deleting the token made reconnects impossible (403). logind's Service=cockpit probe is racy inside the PAM close_session hook, so live-client detection on the unix socket (/proc/net/unix, connected endpoints, bounded read) is authoritative. Fail-safe direction: unreadable /proc or any exception counts as "client may be connected" so tokens are never deleted from an unverified state.
+Context: issue #158
