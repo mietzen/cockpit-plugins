@@ -1,0 +1,4 @@
+Topic: code-server-user-resolution
+Decision: UserResolutionError bypasses every inner except-Exception handler and reaches the helper's single JSON boundary ({"code":"user-unresolved"}); install_code_server() validates the caller before any package-manager work
+Rationale: Reviewer found save_config/install degraded the fail-closed error to a generic message, and "install" ignored --user so apt could run before resolution; the frontend companion PR branches on the code field.
+Context: issue #159, PR #163 review follow-up
