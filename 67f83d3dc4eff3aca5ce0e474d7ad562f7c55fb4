@@ -1,0 +1,4 @@
+Topic: code-server-boot-order
+Decision: Ship a systemd drop-in for the upstream template unit (ExecStartPre=+/usr/libexec/cockpit-code-server/prepare_socket_dir.py %i + StartLimitIntervalSec=0) and have manage_service() run 'systemctl reset-failed <unit>' before start/restart
+Rationale: code-server@.service is WantedBy=default.target and starts at boot before any plugin call, while /run/code-server/<uid> was created only by the plugin helper -> EACCES on the socket -> Restart=always -> start rate limit -> workbench WebSocket 1006. Creating the dir from the unit itself fixes the ordering at its root; reset-failed makes a previously rate-limited unit retryable from the UI
+Context: Issue #168
