@@ -28,17 +28,24 @@
 #        event that carries foreign commits never arms. (Committer is NOT
 #        checked on purpose: dependabot commits are committed by GitHub's
 #        web-flow signer, so a committer check would block every bot PR.)
-#     3. The `disarm` job runs on every non-dependabot actor and disables
-#        auto-merge for same-repo PRs. It lands in seconds while a fresh CI run
-#        on a new head takes minutes, so it also wins the race.
+#     3. The `disarm` job runs on every non-dependabot actor, for
+#        Dependabot-authored same-repo PRs, and disables auto-merge there. It
+#        lands in seconds while a fresh CI run on a new head takes minutes, so
+#        it also wins the race.
 #
-# TRIGGERS: `synchronize` keeps the pin pointing at the newest head and re-arms
-#   after our own disarm job (or a manual dis-arm) has fired — not because a
-#   force-push is expected to disarm auto-merge, which it does not.
+# TRIGGERS: `synchronize` is required for LIVENESS, not for safety. The pending
+#   auto-merge carries a head pin that AutoMergeRequest does not expose (no
+#   expectedHeadOid field), so a pin left on a superseded commit is invisible
+#   and would make the PR permanently unmergeable while every check stays
+#   green — the exact #140/#142 symptom. The arm step therefore never trusts an
+#   existing arming: it disables it and re-arms against the freshly verified
+#   head, and that disable-then-re-arm sequence has to run on every new head,
+#   which is what a `synchronize` event gives us.
 #
 # IDEMPOTENCY: every step reads state first (auto-merge armed? already
-#   approved? PR still open?) so a re-run on an already-armed PR is a no-op and
-#   never a red run, and a final step fails loudly if a PR is left unarmed.
+#   approved? PR still open?) so a re-run on an already-armed PR is safe and
+#   never an avoidable red run, and a final step fails loudly if a PR is left
+#   unarmed.
 name: Auto Merge Dependabot
 on:
   pull_request:
@@ -128,24 +135,37 @@ jobs:
         run: |
           set -euo pipefail
           state=$(gh pr view "${PR}" --json state --jq '.state')
-          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
 
           if [ "${state}" != "OPEN" ]; then
             echo "PR #${PR} is ${state}; nothing to arm."
             exit 0
           fi
-          if [ "${armed}" = "yes" ]; then
-            echo "PR #${PR} is already armed for auto-merge; nothing to do."
-            exit 0
-          fi
 
+          # Stale-event check comes FIRST so a newer synchronize run always owns
+          # the head; arming from an older event would pin a superseded commit.
           current_head=$(gh pr view "${PR}" --json headRefOid --jq '.headRefOid')
           if [ "${current_head}" != "${HEAD_SHA}" ]; then
-            # A newer synchronize run owns the current head; arming from this
-            # stale event would pin the wrong commit.
             echo "::notice::Head moved ${HEAD_SHA} -> ${current_head}; skipping, a newer run will arm it."
             echo "skipped_stale=true" >> "${GITHUB_OUTPUT}"
             exit 0
+          fi
+
+          # LIVENESS: an existing auto-merge may be pinned to a superseded head.
+          # A Dependabot rebase is a write-permission force-push, which per
+          # GitHub's documented rule does NOT disarm auto-merge — it leaves the
+          # pin on the old commit, and AutoMergeRequest exposes no
+          # expectedHeadOid, so staleness is not observable. Never trust an
+          # existing arming: always drop it and re-arm against the verified
+          # head below.
+          armed=$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')
+          if [ "${armed}" = "yes" ]; then
+            echo "PR #${PR} is already armed; re-pinning to ${HEAD_SHA}."
+            # Tolerate the error: the server may have cancelled it already.
+            gh pr merge "${PR}" --disable-auto || true
+            if [ "$(gh pr view "${PR}" --json autoMergeRequest --jq 'if .autoMergeRequest then "yes" else "no" end')" = "yes" ]; then
+              echo "::error::Auto-merge is still enabled on PR #${PR} after --disable-auto; refusing to leave a stale pin in place."
+              exit 1
+            fi
           fi
 
           # --match-head-commit makes the pending auto-merge conditional on this
@@ -219,10 +239,13 @@ jobs:
     runs-on: ubuntu-26.04
     # Fires for any actor that is not the bot — including collaborators WITH
     # write permission, whose pushes do not disarm auto-merge themselves.
-    # Fork PRs are excluded: their heads cannot be pushed by our collaborators
-    # and the App installation cannot touch them anyway.
+    # Restricted to Dependabot-authored same-repo PRs so it never cancels an
+    # unrelated human PR's auto-merge or makes human PRs depend on the App
+    # secrets. Fork PRs are excluded: their heads cannot be pushed by our
+    # collaborators and the App installation cannot touch them anyway.
     if: >-
       github.actor != 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
       github.event.pull_request.head.repo.full_name == github.repository
     steps:
       - uses: actions/checkout@v7
