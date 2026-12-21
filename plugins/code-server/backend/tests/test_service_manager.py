@@ -18,6 +18,7 @@ from backend.service_manager import (
     read_pinned_version,
     get_or_create_user_token,
 )
+from backend.config_manager import UserResolutionError
 
 
 def test_get_binary_info_not_installed():
@@ -899,3 +900,17 @@ def test_code_server_has_live_clients_true_when_table_exceeds_read_cap(tmp_path)
     with patch("backend.service_manager.get_code_server_socket_paths", return_value=[CONNECTED_SOCK]), \
          patch("backend.service_manager.PROC_NET_UNIX_PATH", str(proc_file)):
         assert code_server_has_live_clients("alice") is True
+
+
+def test_install_code_server_resolves_user_before_any_package_manager_work():
+    """Fail closed: an unresolvable caller must not reach apt/dnf or systemctl."""
+    with patch("shutil.which", return_value="/usr/bin/apt-get") as mock_which, \
+         patch("subprocess.run") as mock_run, \
+         patch("backend.service_manager.manage_service") as mock_manage:
+        with pytest.raises(UserResolutionError) as excinfo:
+            install_code_server(CODE_SERVER_UPSTREAM_VERSION, "ghost-account-159")
+
+        assert "--user" in str(excinfo.value)
+        mock_which.assert_not_called()
+        mock_run.assert_not_called()
+        mock_manage.assert_not_called()

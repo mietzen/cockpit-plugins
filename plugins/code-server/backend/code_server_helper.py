@@ -17,6 +17,7 @@ try:
         write_code_server_config,
         resolve_username,
         get_user_uid,
+        UserResolutionError,
         AUTH_PASSWORD,
     )
     from .service_manager import (
@@ -36,6 +37,7 @@ except ImportError:
         write_code_server_config,
         resolve_username,
         get_user_uid,
+        UserResolutionError,
         AUTH_PASSWORD,
     )
     from service_manager import (
@@ -147,11 +149,16 @@ def handle_command(args: List[str]) -> Dict[str, Any]:
             if success:
                 return {"status": "ok", "message": "Configuration saved"}
             return {"status": "error", "error": "Failed to write configuration file"}
+        except UserResolutionError:
+            # Never downgrade fail-closed resolution to a generic error: let
+            # main() attach the shared {"code": "user-unresolved"} envelope.
+            raise
         except Exception as e:
             return {"status": "error", "error": str(e)}
 
     elif parsed.action == "install":
-        res = install_code_server()
+        # Resolve the caller before any install work happens.
+        res = install_code_server(username=parsed.user)
         if res.get("success"):
             return {"status": "ok", "message": "Code server installed successfully", "output": res.get("output")}
         return {"status": "error", "error": res.get("error"), "output": res.get("output")}
@@ -168,7 +175,17 @@ def main():
         print(json.dumps({"status": "error", "error": "No command specified"}))
         sys.exit(1)
 
-    result = handle_command(sys.argv[1:])
+    try:
+        result = handle_command(sys.argv[1:])
+    except UserResolutionError as e:
+        # Fail closed: never act on a guessed account. Resolution happens before
+        # any chown/systemctl side effect, so the error path touches no account.
+        result = {
+            "status": "error",
+            "error": str(e),
+            "code": "user-unresolved",
+        }
+
     print(json.dumps(result))
     if result.get("status") == "error":
         sys.exit(1)

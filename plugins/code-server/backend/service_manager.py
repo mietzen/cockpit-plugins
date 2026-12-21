@@ -86,6 +86,7 @@ try:
         get_user_config_path,
         get_user_uid,
         parse_code_server_config,
+        UserResolutionError,
     )
 except ImportError:
     from config_manager import (
@@ -94,6 +95,7 @@ except ImportError:
         get_user_config_path,
         get_user_uid,
         parse_code_server_config,
+        UserResolutionError,
     )
 
 
@@ -677,6 +679,10 @@ def install_code_server(
     username: Optional[str] = None,
 ) -> Dict[str, Any]:
     try:
+        # Resolve and validate the caller first: an unresolvable or unknown
+        # account must fail closed before apt/dnf or systemctl ever runs.
+        get_user_uid(username)
+
         if shutil.which("apt-get"):
             cmd = ["apt-get", "install", "-y", "code-server"]
         elif shutil.which("dnf"):
@@ -701,5 +707,9 @@ def install_code_server(
             "output": f"code-server v{version} installed and service started successfully",
         }
 
+    except UserResolutionError:
+        # Fail-closed resolution must reach the helper's JSON boundary instead of
+        # being reported as a generic install failure.
+        raise
     except Exception as e:
         return {"success": False, "error": str(e)}

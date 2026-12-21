@@ -2,7 +2,7 @@ import os
 import pwd
 import secrets
 from dataclasses import dataclass, asdict
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Tuple
 
 AUTH_PASSWORD = "password"
 AUTH_NONE = "none"
@@ -10,6 +10,32 @@ DEFAULT_BIND_ADDR = "127.0.0.1:8080"
 DEFAULT_AUTH = AUTH_NONE
 DEFAULT_SOCKET_MODE = "600"
 PASSWORD_TOKEN_BYTES = 24
+
+# Appended to every user-resolution failure so the caller knows how to proceed.
+USER_HINT = "Pass the target account explicitly with --user <name>."
+
+# Environment variables that identify the *calling* account, in order of trust.
+# PAM_USER is set authoritatively by PAM (pam_exec hooks, e.g. session_cleanup.sh),
+# SUDO_USER by sudo, and COCKPIT_USER only when a Cockpit bridge/spawn "environ"
+# mapping provides it. Everything else is a guess and therefore not allowed.
+TRUSTED_USER_ENV_VARS: Tuple[str, ...] = ("PAM_USER", "SUDO_USER", "COCKPIT_USER")
+
+
+class UserResolutionError(Exception):
+    """The target account could not be determined unambiguously.
+
+    Guessing is forbidden: the managed code-server instance runs with
+    ``auth: none``, so resolving to the wrong account hands one user another
+    user's shell and filesystem.
+    """
+
+
+def _non_root_env_user(var: str) -> Optional[str]:
+    """Return a usable user name from environment *var*, else ``None``."""
+    value = (os.environ.get(var) or "").strip()
+    if not value or value == "root":
+        return None
+    return value
 
 
 @dataclass
@@ -63,38 +89,56 @@ class CodeServerConfig:
 
 
 def resolve_username(username: Optional[str] = None) -> str:
-    if username and username != "root":
-        return username
-    sudo_user = os.environ.get("SUDO_USER")
-    if sudo_user and sudo_user != "root":
-        return sudo_user
-    logname = os.environ.get("LOGNAME") or os.environ.get("USER")
-    if logname and logname != "root":
-        return logname
-    if username == "root":
+    """Return the account a request is for, or raise instead of guessing.
+
+    Precedence (first match wins, then stop):
+
+      1. explicit ``username`` argument (``--user``)
+      2. ``PAM_USER``    -- authoritative for pam_exec hooks
+      3. ``SUDO_USER``   -- the account sudo escalated from
+      4. ``COCKPIT_USER``-- only if a Cockpit bridge/spawn passes it
+      5. ``LOGNAME`` / ``USER`` -- trusted only when the value is not ``root``
+      6. the literal ``root`` argument resolves to ``root``
+
+    There is deliberately no ``/etc/passwd`` scan: returning the first human uid
+    made every Cockpit session resolve to uid 1000's account (cross-user
+    instance access).
+    """
+    if username:
+        candidate = username.strip()
+        if candidate and candidate != "root":
+            return candidate
+
+    for var in TRUSTED_USER_ENV_VARS:
+        value = _non_root_env_user(var)
+        if value:
+            return value
+
+    value = _non_root_env_user("LOGNAME") or _non_root_env_user("USER")
+    if value:
+        return value
+
+    if username and username.strip() == "root":
         return "root"
-    try:
-        with open("/etc/passwd", "r") as f:
-            for line in f:
-                parts = line.strip().split(":")
-                if len(parts) >= 3 and parts[2].isdigit():
-                    uid = int(parts[2])
-                    if 1000 <= uid < 65534:
-                        return parts[0]
-    except Exception:
-        pass
-    return "root"
+
+    raise UserResolutionError(
+        "Cannot determine the target user: no --user argument and none of "
+        "PAM_USER, SUDO_USER, COCKPIT_USER, LOGNAME or USER identifies a "
+        f"non-root account. {USER_HINT}"
+    )
 
 
 def get_user_uid(username: Optional[str] = None) -> int:
+    """Return the uid of the resolved account; raise rather than default to 1000."""
     user = resolve_username(username)
-    if user and user != "root":
-        try:
-            pw = pwd.getpwnam(user)
-            return pw.pw_uid
-        except Exception:
-            pass
-    return 1000
+    if user == "root":
+        return 0
+    try:
+        return pwd.getpwnam(user).pw_uid
+    except KeyError:
+        raise UserResolutionError(
+            f"No local account named {user!r}; refusing to guess a uid. {USER_HINT}"
+        ) from None
 
 
 def get_default_socket_path_for_user(username: Optional[str] = None) -> str:
@@ -134,9 +178,11 @@ def get_user_config_path(username: Optional[str] = None) -> str:
 
 
 def parse_code_server_config(path: str, username: Optional[str] = None) -> CodeServerConfig:
-    default_socket = get_default_socket_path_for_user(username)
     if not os.path.isfile(path):
-        return CodeServerConfig(socket=default_socket, socket_mode=DEFAULT_SOCKET_MODE)
+        return CodeServerConfig(
+            socket=get_default_socket_path_for_user(username),
+            socket_mode=DEFAULT_SOCKET_MODE,
+        )
 
     raw_data: Dict[str, Any] = {}
     has_explicit_target = False
@@ -182,7 +228,9 @@ def parse_code_server_config(path: str, username: Optional[str] = None) -> CodeS
         pass
 
     if not has_explicit_target:
-        raw_data["socket"] = default_socket
+        # Resolved here, not up front: an explicitly configured socket/bind-addr is
+        # authoritative and must not depend on being able to resolve the account.
+        raw_data["socket"] = get_default_socket_path_for_user(username)
         raw_data["socket_mode"] = DEFAULT_SOCKET_MODE
 
     if not raw_data.get("auth"):
