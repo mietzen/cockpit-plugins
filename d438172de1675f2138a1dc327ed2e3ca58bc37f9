@@ -1,0 +1,4 @@
+Topic: code-server-caddy-origin
+Decision: Drop the browser Origin header on the hop from the plugin's Caddy to the code-server unix socket (header_up -Origin inside the code-server reverse_proxy block).
+Rationale: code-server requires Origin == Host on WebSocket upgrades. Our Caddy forwards the Host it received, so any fronting proxy that rewrites Host (caddy-docker-proxy -> 192.168.40.10:9090) makes the upgrade fail with a bare 403 and the workbench reports WS close 1006. Measured on the test VM: no Origin -> 101, Origin == Host -> 101, Origin != Host -> 403. Removing Origin on this last hop is safe because forward_auth (Cockpit session, SameSite=Strict) and the cs_token gate run before the socket, so only an authenticated client gets there.
+Context: issue #170
