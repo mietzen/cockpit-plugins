@@ -210,6 +210,8 @@ test.describe.serial("Cockpit ZFS Storage Plugin E2E Test Suite", () => {
   });
 
   test("2. Create ZFS Pool via Web UI Wizard and verify on filesystem", async () => {
+    // Bounded polls for wizard completion + zpool create need more than the 60s default.
+    test.setTimeout(180000);
     const frame = await getFrame();
 
     // Navigate to Pools tab
