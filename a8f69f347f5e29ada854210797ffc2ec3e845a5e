@@ -1,0 +1,4 @@
+Topic: file-sharing-e2e
+Decision: Test 11 matrix step asserts aria-selected on the User Access Matrix tab, the matrix table visibility, the search input value and that a filtered row (match or 'no data' placeholder) renders, replacing the last isVisible({2000}) probes and the waitForTimeout(300).
+Rationale: the matrix subtab kept the same blind-probe pattern that caused the flake; expect()-based assertions verify the resulting state and fail loudly instead of silently skipping, so test strength only increases.
+Context: issue #147 acceptance criteria (assertions stronger or equal, no blanket sleeps)
