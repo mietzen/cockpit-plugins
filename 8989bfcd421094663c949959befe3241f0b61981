@@ -1,0 +1,4 @@
+Topic: code-server-user-resolution
+Decision: UserResolutionError bypasses every inner except-Exception handler and reaches the helper's single JSON boundary ({"code":"user-unresolved"}); install_code_server() validates the caller before any package-manager work; parse_code_server_config() resolves the default socket lazily so explicit sockets need no account lookup
+Rationale: Reviewer found save_config/install degraded the fail-closed error to a generic message, and "install" ignored --user so apt could run before resolution; the frontend companion PR branches on the code field. Lazy default-socket resolution was required to keep #160's custom-socket discovery working for unresolvable accounts after the fail-closed change.
+Context: issue #159, PR #163 review follow-up, rebased onto 1331366 (#160)
