@@ -1,0 +1,4 @@
+Topic: upstream-sync-workflows
+Decision: Prune step is continue-on-error: true and each gh api -X DELETE is wrapped in an if that emits ::warning title=Branch prune failed:: and continues; the summary line reports pruned/failed counts.
+Rationale: The update step is gated by if: has_update == 'true', implicitly ANDed with success(); an unguarded DELETE under set -e aborted the prune and silently skipped that week's version bump — the exact failure this PR exists to eliminate. Housekeeping must never be on the critical path.
+Context: review of PR #154 (non-blocking finding, fixed as follow-up commit); guards unchanged - deletion still only inside the chore/update-<package>-v namespace.
