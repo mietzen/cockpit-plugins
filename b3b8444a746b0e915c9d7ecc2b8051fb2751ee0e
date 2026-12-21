@@ -1,0 +1,4 @@
+Topic: code-server upstream version test
+Decision: test_read_pinned_version derives expected versions from plugins/code-server/upstream.json instead of asserting literals
+Rationale: The literals ("4.139.1" / "2.11.7") made every automated upstream-sync PR fail the code-server CI leg by construction, so bumps could never merge. Loading upstream.json tests the parser contract (echo the configured pin) while leaving the pin value to its owner. Non-tautological: a parser returning fallback fails; bogus-name assertion keeps fallback branch covered. Verified bump-safe with 9.9.9 pins in a /tmp copy and coverage moved 87%->88% lines on service_manager.py.
+Context: issue #153, unblocks PR #144 (caddy 2.11.9) and PR #145 (code-server 4.151.0)
