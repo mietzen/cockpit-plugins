@@ -9,7 +9,9 @@ fi
 # Configure code-server plugin environment and certificates
 if [ "@@PLUGIN_NAME@@" = "code-server" ]; then
     mkdir -p /run/code-server
-    chmod 1777 /run/code-server
+    # 0755 root:root, never world-writable: a 1777 parent would let any user plant
+    # /run/code-server/<uid> -> /etc for the root ExecStartPre helper (CWE-59).
+    chmod 0755 /run/code-server
     if command -v systemd-tmpfiles >/dev/null 2>&1; then
         systemd-tmpfiles --create /usr/lib/tmpfiles.d/cockpit-code-server.conf 2>/dev/null || true
     fi

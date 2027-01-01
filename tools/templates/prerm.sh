@@ -16,6 +16,8 @@ if [ "@@PLUGIN_NAME@@" = "code-server" ]; then
         rm -f /etc/systemd/system/cockpit-caddy.service
         rm -rf /etc/cockpit-code-server
         rm -f /usr/lib/tmpfiles.d/cockpit-code-server.conf
+        rm -f /etc/systemd/system/code-server@.service.d/10-cockpit-code-server.conf
+        rmdir /etc/systemd/system/code-server@.service.d 2>/dev/null || true
         rm -rf /run/code-server
         if [ -f /usr/share/pam-configs/cockpit-code-server ]; then
             rm -f /usr/share/pam-configs/cockpit-code-server

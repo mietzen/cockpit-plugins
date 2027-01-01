@@ -103,6 +103,7 @@ if command -v rpmbuild >/dev/null 2>&1; then
     if [ "${PLUGIN_NAME}" = "code-server" ]; then
         RPM_EXTRA_FILES="%{_sysconfdir}/systemd/system/cockpit.socket.d/10-code-server.conf
 %{_sysconfdir}/systemd/system/cockpit-caddy.service
+%{_sysconfdir}/systemd/system/code-server@.service.d/10-cockpit-code-server.conf
 %{_sysconfdir}/cockpit-code-server/Caddyfile
 /usr/lib/tmpfiles.d/cockpit-code-server.conf"
     fi
@@ -216,6 +217,14 @@ if [ -d "${PWD}/${PLUGIN_DIR}/packaging" ]; then
     if [ -f "${PWD}/${PLUGIN_DIR}/packaging/tmpfiles/cockpit-code-server.conf" ]; then
         mkdir -p %{buildroot}/usr/lib/tmpfiles.d
         cp "${PWD}/${PLUGIN_DIR}/packaging/tmpfiles/cockpit-code-server.conf" %{buildroot}/usr/lib/tmpfiles.d/
+    fi
+    # Drop-in for the upstream template unit: fixes the boot-order EACCES on
+    # /run/code-server/<uid> (prepare_socket_dir.py runs as ExecStartPre).
+    if [ -f "${PWD}/${PLUGIN_DIR}/packaging/systemd/code-server@.service.d/10-cockpit-code-server.conf" ]; then
+        mkdir -p %{buildroot}/etc/systemd/system/code-server@.service.d
+        cp "${PWD}/${PLUGIN_DIR}/packaging/systemd/code-server@.service.d/10-cockpit-code-server.conf" \
+           %{buildroot}/etc/systemd/system/code-server@.service.d/10-cockpit-code-server.conf
+        chmod 644 %{buildroot}/etc/systemd/system/code-server@.service.d/10-cockpit-code-server.conf
     fi
 fi
 if [ -d "${PWD}/packages/common/python/cockpit_common" ]; then
